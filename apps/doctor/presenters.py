@@ -147,6 +147,17 @@ def _map_presentation_value(value: str) -> str:
     return mapping.get(value, value)
 
 
+def _is_present_optional_lab(value: Any) -> bool:
+    """Return True when an optional numeric lab value is present and displayable."""
+    if value is None or isinstance(value, bool):
+        return False
+    if isinstance(value, (int, float)):
+        return True
+    if isinstance(value, str):
+        return bool(value.strip())
+    return False
+
+
 def _format_value_or_fallback(value: Any) -> str:
     """Return human-readable value with 'não informado' fallback."""
     if value is None:
@@ -633,21 +644,33 @@ class DoctorReportPresenter:
             hb = labs.get("hb_g_dl")
             platelets = labs.get("platelets_per_mm3")
             inr = labs.get("inr")
+            sodium = labs.get("sodium_meq_l")
+            potassium = labs.get("potassium_meq_l")
             ecg_present = ecg.get("report_present")
             ecg_alert = ecg.get("abnormal_flag")
         else:
             hb = _extract_nested(self.structured_data, "eda", "labs", "hb_g_dl")
             platelets = _extract_nested(self.structured_data, "eda", "labs", "platelets_per_mm3")
             inr = _extract_nested(self.structured_data, "eda", "labs", "inr")
+            sodium = _extract_nested(self.structured_data, "eda", "labs", "sodium_meq_l")
+            potassium = _extract_nested(self.structured_data, "eda", "labs", "potassium_meq_l")
             ecg_present = _extract_nested(self.structured_data, "eda", "ecg", "report_present")
             ecg_alert = _extract_nested(self.structured_data, "eda", "ecg", "abnormal_flag")
         lab_lines = [
             f"- Hb: {_format_value_or_fallback(hb)}",
             f"- Plaquetas: {_format_value_or_fallback(platelets)}",
             f"- INR: {_format_value_or_fallback(inr)}",
-            f"- ECG presente: {_format_value_or_fallback(ecg_present)}",
-            f"- ECG sinal de alerta: {_format_unknown_with_evidence(ecg_alert)}",
         ]
+        if _is_present_optional_lab(sodium):
+            lab_lines.append(f"- Sódio: {_format_value_or_fallback(sodium)}")
+        if _is_present_optional_lab(potassium):
+            lab_lines.append(f"- Potássio: {_format_value_or_fallback(potassium)}")
+        lab_lines.extend(
+            [
+                f"- ECG presente: {_format_value_or_fallback(ecg_present)}",
+                f"- ECG sinal de alerta: {_format_unknown_with_evidence(ecg_alert)}",
+            ]
+        )
         return [
             *self._build_clinical_alert_lines_from_signals(),
             *self._build_medication_alert_lines(),

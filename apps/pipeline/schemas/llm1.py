@@ -90,6 +90,8 @@ class Llm1Labs(StrictModel):
     ttpa_seconds: float | None = None
     urea_mg_dl: float | None = None
     creatinine_mg_dl: float | None = None
+    sodium_meq_l: float | None = None
+    potassium_meq_l: float | None = None
     source_text_hint: str | None
 
 

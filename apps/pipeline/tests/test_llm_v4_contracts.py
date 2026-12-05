@@ -537,3 +537,55 @@ class TestLlm1V4BodySectionPromptGuidance:
         )
         for new_prompt_text in (motive_segment, field_path_segment, guarantee_line):
             assert not _accented_characters_in(new_prompt_text), new_prompt_text
+
+
+class TestSodiumPotassiumExtractionContract:
+    """Contrato 4.0 de extração informativa de sódio e potássio em common_preop.labs."""
+
+    def test_llm1_v4_accepts_sodium_and_potassium_in_common_preop_labs(self) -> None:
+        common = _common_preop()
+        common["labs"]["sodium_meq_l"] = 138.0
+        common["labs"]["potassium_meq_l"] = 4.2
+        payload = _llm1_v4_payload(procedures=[_simple_procedure("eda")], common_preop=common)
+
+        validated = Llm1ResponseV4.model_validate(payload)
+        assert validated.common_preop.labs.sodium_meq_l == 138.0
+        assert validated.common_preop.labs.potassium_meq_l == 4.2
+
+        dumped = validated.model_dump(mode="json")
+        assert dumped["common_preop"]["labs"]["sodium_meq_l"] == 138.0
+        assert dumped["common_preop"]["labs"]["potassium_meq_l"] == 4.2
+
+    def test_llm1_v4_defaults_sodium_and_potassium_to_none_for_backward_compat(self) -> None:
+        payload = _llm1_v4_payload(procedures=[_simple_procedure("eda")])
+
+        validated = Llm1ResponseV4.model_validate(payload)
+        assert validated.common_preop.labs.sodium_meq_l is None
+        assert validated.common_preop.labs.potassium_meq_l is None
+
+    def test_llm1_v4_strict_json_schema_includes_sodium_and_potassium(self) -> None:
+        from apps.pipeline.llm import _normalize_openai_strict_schema
+
+        normalized = _normalize_openai_strict_schema(Llm1ResponseV4.model_json_schema())
+        defs = cast(dict[str, Any], normalized["$defs"])
+        labs_schema = defs["Llm1Labs"]
+        assert "sodium_meq_l" in labs_schema["properties"]
+        assert "potassium_meq_l" in labs_schema["properties"]
+        assert "sodium_meq_l" in labs_schema["required"]
+        assert "potassium_meq_l" in labs_schema["required"]
+
+    def test_llm1_v4_prompt_instructs_most_recent_sodium_and_potassium(self) -> None:
+        assert "sodium_meq_l" in LLM1_V4_DEFAULT_USER_PROMPT
+        assert "potassium_meq_l" in LLM1_V4_DEFAULT_USER_PROMPT
+        assert "mais recente" in LLM1_V4_DEFAULT_USER_PROMPT.lower()
+
+        rendered = _render_user_prompt(
+            template=STALE_USER_PROMPT_TEMPLATE,
+            case_id="case-na-k-1",
+            agency_record_number="12345",
+            declared_procedure_types=("eda",),
+            clean_text="Na 136 (01/12), Na 140 (04/12), K 4.1 (04/12).",
+        )
+        assert "sodium_meq_l" in rendered
+        assert "potassium_meq_l" in rendered
+        assert "mais recente" in rendered.lower()

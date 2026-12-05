@@ -374,6 +374,100 @@ class TestDoctorReportPresenter:
         assert "INR" in findings
         assert "1.0" in findings
         assert "ECG" in findings
+        assert "Sódio" not in findings
+        assert "Potássio" not in findings
+
+    def test_critical_findings_shows_sodium_and_potassium_when_available_v2(self):
+        """When sodium and potassium are available in v2/v3/v4 labs, show them without units or dates."""
+        presenter = DoctorReportPresenter(
+            structured_data={
+                "schema_version": "4.0",
+                "common_preop": {
+                    "labs": {
+                        "hb_g_dl": 9.1,
+                        "platelets_per_mm3": 222000,
+                        "inr": 1.29,
+                        "sodium_meq_l": 138,
+                        "potassium_meq_l": 4.2,
+                    },
+                    "ecg": {
+                        "report_present": "no",
+                        "abnormal_flag": "unknown",
+                    },
+                },
+                "requested_procedures": [{"procedure_type": "eda"}],
+            },
+            summary_text="",
+            suggested_action={},
+        )
+        findings = presenter.build_report()["blocks"]["achados_criticos"]
+        assert "- Sódio: 138" in findings
+        assert "- Potássio: 4.2" in findings
+        assert findings.index("- INR: 1.29") < findings.index("- Sódio: 138")
+        assert findings.index("- Sódio: 138") < findings.index("- Potássio: 4.2")
+        assert findings.index("- Potássio: 4.2") < findings.index("- ECG presente: não")
+
+    def test_critical_findings_shows_only_available_electrolyte(self):
+        """Show only whichever of sodium or potassium is present; omit None values."""
+        only_sodium = DoctorReportPresenter(
+            structured_data={
+                "schema_version": "4.0",
+                "common_preop": {
+                    "labs": {
+                        "hb_g_dl": 10.0,
+                        "platelets_per_mm3": 200000,
+                        "inr": 1.1,
+                        "sodium_meq_l": 141.5,
+                        "potassium_meq_l": None,
+                    },
+                },
+                "requested_procedures": [{"procedure_type": "eda"}],
+            },
+            summary_text="",
+            suggested_action={},
+        ).build_report()["blocks"]["achados_criticos"]
+        assert "- Sódio: 141.5" in only_sodium
+        assert all("Potássio" not in line for line in only_sodium)
+
+        only_potassium = DoctorReportPresenter(
+            structured_data={
+                "schema_version": "4.0",
+                "common_preop": {
+                    "labs": {
+                        "hb_g_dl": 10.0,
+                        "platelets_per_mm3": 200000,
+                        "inr": 1.1,
+                        "sodium_meq_l": None,
+                        "potassium_meq_l": 3.8,
+                    },
+                },
+                "requested_procedures": [{"procedure_type": "eda"}],
+            },
+            summary_text="",
+            suggested_action={},
+        ).build_report()["blocks"]["achados_criticos"]
+        assert "- Potássio: 3.8" in only_potassium
+        assert all("Sódio" not in line for line in only_potassium)
+
+    def test_critical_findings_shows_sodium_and_potassium_in_legacy_labs(self):
+        """Legacy 1.1 payloads with eda.labs sodium/potassium also render them when present."""
+        findings = DoctorReportPresenter(
+            structured_data={
+                "eda": {
+                    "labs": {
+                        "hb_g_dl": 11.2,
+                        "platelets_per_mm3": 180000,
+                        "inr": 1.05,
+                        "sodium_meq_l": 135,
+                        "potassium_meq_l": 4.9,
+                    },
+                },
+            },
+            summary_text="",
+            suggested_action={},
+        ).build_report()["blocks"]["achados_criticos"]
+        assert "- Sódio: 135" in findings
+        assert "- Potássio: 4.9" in findings
 
     # ── Critical pending ──────────────────────────────────────────────
 

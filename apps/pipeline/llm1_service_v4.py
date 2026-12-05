@@ -94,11 +94,15 @@ Valores fixos e enums obrigatorios:
 - Ecoendoscopia e CPRE sao procedimentos independentes: NAO usar subtype de
   EDA; preencher apenas name, urgency e evidence_spans.
 - common_preop: labs {hb_g_dl, hct_percent, platelets_per_mm3, tp_seconds,
-  inr, rni, ttpa_seconds, urea_mg_dl, creatinine_mg_dl}, ecg
+  inr, rni, ttpa_seconds, urea_mg_dl, creatinine_mg_dl, sodium_meq_l,
+  potassium_meq_l}, ecg
   {report_present, abnormal_flag}, asa {bucket}, cardiovascular_risk {level},
   rulebook_signals (minimum_exam_evidence, conditional_exam_requirements,
   clinical_flags), comorbidities_described[], medications_described[],
   abdominal_imaging[], evidence_spans[].
+  Para sodium_meq_l (sodio/Na+) e potassium_meq_l (potassio/K+), extrair
+  sempre o resultado numerico mais recente disponivel no relatorio (usar null
+  quando nao informado; campos puramente informativos).
 - common_preop.abdominal_imaging[]: {modality, anatomical_site,
   report_finding_present, source_document, evidence_context_excerpt,
   finding_excerpt, exam_datetime_iso} com modality ultrasound|ct|mri|mrcp|other,
@@ -266,6 +270,9 @@ def _render_user_prompt(
         "legitimas de solicitacao atual quando o texto sustenta o procedimento.\n"
         "Pacotes sao uma unica identidade: nunca liste o procedimento base "
         "junto do pacote pela mesma solicitacao.\n"
+        "Para common_preop.labs.sodium_meq_l (sodio/Na+) e potassium_meq_l "
+        "(potassio/K+), extrair o resultado numerico mais recente disponivel "
+        "no relatorio; usar null se ausente.\n"
         f"Texto clinico do relatorio:\n{clean_text}"
     )
 
