@@ -8,9 +8,12 @@ from collections import Counter
 
 import fitz  # type: ignore[import-untyped]  # PyMuPDF
 
-# Patterns for watermark detection
-_WATERMARK_DIGIT_TOKEN_PATTERN = re.compile(r"\b([0-9]{3,})\b")
-_WATERMARK_MIN_OCCURRENCES = 11
+# Watermark detection: whole lines made only of 1..N repetitions of a 3+
+# ASCII digit token. Tokens are named by structural evidence across lines,
+# never by global frequency, so inline dates/values are out of scope.
+_WATERMARK_LINE_PATTERN = re.compile(r"^[ \t]*([0-9]{3,})(?:[ \t]+\1)*[ \t]*$")
+_WATERMARK_MIN_ELIGIBLE_LINES = 2
+_PROTECTED_YEAR_TOKEN_LENGTH = 4
 
 # Patterns to extract agency record number from text
 _CODE_LABEL_PATTERN = re.compile(
@@ -33,42 +36,45 @@ def extract_pdf_text(pdf_path: str) -> str:
         pdf_path: Caminho absoluto para o arquivo PDF.
 
     Returns:
-        Texto concatenado de todas as páginas, sem espaços extras.
+        Texto concatenado de todas as páginas, com newline explícito entre
+        elas, sem espaços extras.
     """
     doc = fitz.open(pdf_path)
-    text = ""
-    for page in doc:
-        text += page.get_text()
+    pages = [page.get_text() for page in doc]
     doc.close()
-    return text.strip()
+    return "\n".join(pages).strip()
 
 
 def strip_watermark_and_extract_record(text: str) -> tuple[str, str]:
     """Remove marca d'água do texto e extrai número de registro.
 
-    A marca d'água é um token numérico de 3 ou mais dígitos que aparece
-    mais de 10 vezes ao longo do texto extraído.
+    A marca é identificada por evidência estrutural em linhas inteiras do
+    texto bruto: um token ASCII de 3+ dígitos é nomeado quando pelo menos
+    duas linhas contêm somente 1..N repetições dele. Apenas essas linhas
+    são descartadas; ocorrências inline (datas, valores, unidades) nunca
+    são varridas pela heurística.
 
-    Strategy (portado do legado record_number.py):
-    1. Detectar padrões explícitos de registro (Código: XXXXX, RELATÓRIO...)
-    2. Se encontrado, usar como registro e remover todas as ocorrências
-    3. Remover tokens numéricos repetidos mais de 10 vezes no documento
-    4. Fallback: usar timestamp se nenhum registro encontrado
+    Strategy:
+    1. Capturar o registro explícito (Código:..., RELATÓRIO...) do texto bruto
+    2. Classificar linhas de marca no texto bruto e descartar as nomeadas
+    3. Remover as ocorrências delimitadas do registro, independente da marca
+    4. Normalizar whitespace
+    5. Fallback: usar timestamp se nenhum registro foi encontrado
 
     Returns:
         Tupla (texto_limpo, número_do_registro).
     """
-    # 1. Extract explicit record number patterns
+    # 1. Extract explicit record number patterns from the raw text
     record_number = _extract_record_number(text)
 
     if not record_number:
         record_number = str(_current_epoch_millis())
 
-    # 2. Remove all occurrences of the record number
-    cleaned = re.sub(rf"\b{re.escape(record_number)}\b", " ", text)
+    # 2. Drop watermark lines named by structural evidence in the raw text
+    cleaned = "\n".join(_strip_watermark_lines(text))
 
-    # 3. Strip repeated numeric watermark tokens
-    cleaned = _strip_repeated_digit_watermarks(cleaned, protected_token=record_number)
+    # 3. Remove all occurrences of the record number
+    cleaned = re.sub(rf"\b{re.escape(record_number)}\b", " ", cleaned)
 
     # 4. Normalize whitespace
     cleaned = _normalize_whitespace(cleaned)
@@ -90,16 +96,46 @@ def _current_epoch_millis() -> int:
     return time.time_ns() // 1_000_000
 
 
-def _strip_repeated_digit_watermarks(text: str, *, protected_token: str) -> str:
-    """Remove 3+ digit tokens repeated more than 10 times in the document."""
-    token_counts = Counter(_WATERMARK_DIGIT_TOKEN_PATTERN.findall(text))
-    watermark_tokens = {token for token, count in token_counts.items() if count >= _WATERMARK_MIN_OCCURRENCES}
-    watermark_tokens.discard(protected_token)
+def _strip_watermark_lines(text: str) -> list[str]:
+    """Descarta linhas de marca nomeadas, analisando o texto bruto.
 
-    result = text
-    for token in watermark_tokens:
-        result = re.sub(rf"\b{re.escape(token)}\b", " ", result)
-    return result
+    Linhas protegidas (unitária de quatro dígitos ou valor imediatamente
+    após rótulo terminado em ``:``) não contam como evidência nem são
+    descartadas, mesmo quando o token é nomeado em outras linhas.
+    """
+    lines = text.splitlines()
+    eligible_tokens = [_eligible_watermark_token(lines, index) for index in range(len(lines))]
+    token_lines = Counter(token for token in eligible_tokens if token is not None)
+    named_tokens = {token for token, count in token_lines.items() if count >= _WATERMARK_MIN_ELIGIBLE_LINES}
+    return [
+        line for line, token in zip(lines, eligible_tokens, strict=True) if token is None or token not in named_tokens
+    ]
+
+
+def _eligible_watermark_token(lines: list[str], index: int) -> str | None:
+    """Retorna o token da linha quando ela é evidência de marca; senão ``None``."""
+    match = _WATERMARK_LINE_PATTERN.match(lines[index])
+    if match is None:
+        return None
+    token = match.group(1)
+    return None if _is_protected_watermark_line(lines, index, token) else token
+
+
+def _is_protected_watermark_line(lines: list[str], index: int, token: str) -> bool:
+    """Linha unitária que pode ser ano isolado ou valor de campo rotulado."""
+    if lines[index].split() != [token]:
+        return False
+    if len(token) == _PROTECTED_YEAR_TOKEN_LENGTH:
+        return True
+    return _previous_nonempty_line(lines, index).rstrip().endswith(":")
+
+
+def _previous_nonempty_line(lines: list[str], index: int) -> str:
+    """Última linha não vazia antes de ``index`` no texto bruto."""
+    for previous_index in range(index - 1, -1, -1):
+        if lines[previous_index].strip():
+            return lines[previous_index]
+    return ""
 
 
 def extract_explicit_record_number(text: str) -> str:
