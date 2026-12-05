@@ -34,6 +34,7 @@ from apps.cases.procedures import (
 from apps.intake.patient_identity import (
     PatientIdentity,
     assert_no_identity_leaks,
+    build_patient_identity_review_payload,
     count_identity_occurrences,
     extract_patient_identity,
     identity_from_stored_fields,
@@ -1101,6 +1102,22 @@ def _safe_failure_message(error: Exception) -> str:
     return str(error)[:_SAFE_MESSAGE_MAX_CHARS]
 
 
+def _identity_review_notice(error: Exception) -> dict[str, object] | None:
+    """Aviso de revisão manual para identidade ambígua; ``None`` nos demais erros.
+
+    Só ``require_maskable`` marca ``identity_status``; ``failed`` (exceção do
+    parser) e ``PatientIdentityLeakError`` (guarda final) são defeitos do
+    sistema, não do documento, e permanecem falha genérica (D3). Booleanos
+    vêm da exceção (nunca valores — PI-10/D8).
+    """
+    if getattr(error, "identity_status", None) != "ambiguous":
+        return None
+    return build_patient_identity_review_payload(
+        name_resolved=bool(getattr(error, "identity_name_resolved", False)),
+        cns_resolved=bool(getattr(error, "identity_cns_resolved", False)),
+    )
+
+
 def _record_pipeline_failure(*, case_id: uuid.UUID, error: Exception) -> None:
     """Registra PIPELINE_FAILED com instancia limpa ou propaga (S1/D7).
 
@@ -1139,6 +1156,16 @@ def _record_pipeline_failure(*, case_id: uuid.UUID, error: Exception) -> None:
             "error_code": error_code,
             "stage": stage,
         }
+        if persisted_status in (CaseStatus.LLM_STRUCT, CaseStatus.LLM_SUGGEST, CaseStatus.FAILED):
+            # Identidade ambígua (PI-09) falha ANTES da reconciliação de
+            # procedimento e nunca vira revisão NIR pelo gate de escopo; sem
+            # este aviso o NIR só vê "Falha no Processamento" e reenvia o
+            # mesmo documento. Publica o motivo acionável no mesmo contrato
+            # ``manual_review_required`` que os presenters já renderizam,
+            # sem tocar no desfecho FAILED/PIPELINE_FAILED (D1/D2).
+            notice = _identity_review_notice(error)
+            if notice is not None:
+                fresh.suggested_action = notice
         if persisted_status in (CaseStatus.LLM_STRUCT, CaseStatus.LLM_SUGGEST):
             fresh._record_event("PIPELINE_FAILED", payload=payload)
             fresh.save()

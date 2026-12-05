@@ -962,6 +962,81 @@ class TestCaseDetailScopeGatedResult:
         assert "Revisão Manual Obrigatória" in content
         assert "Tipo de exame nao identificado" in content
 
+    def test_failed_identity_ambiguous_shows_manual_review_notice(self, client) -> None:
+        """Slice 001 identity-ambiguous-nir-notice: FAILED por identidade ambígua mostra motivo acionável, sem card de correção de tipo."""
+        client, user = _nir_client(client)
+        case = Case.objects.create(
+            created_by=user,
+            agency_record_number="IDENT-AMB-001",
+            status=CaseStatus.FAILED,
+            patient_identity_status="ambiguous",
+            suggested_action={
+                "schema_version": "1.1",
+                "language": "pt-BR",
+                "decision": "manual_review_required",
+                "suggestion": "manual_review_required",
+                "reason_code": "patient_identity_ambiguous",
+                "reason_text": (
+                    "Identidade do paciente não determinada com segurança no documento. "
+                    "O nome do paciente aparece de formas diferentes no cabeçalho. "
+                    "Corrija o documento de origem e envie novamente."
+                ),
+                "evidence": {
+                    "identity_status": "ambiguous",
+                    "identity_name_resolved": False,
+                    "identity_cns_resolved": True,
+                },
+            },
+        )
+        response = client.get(reverse("intake:case_detail", args=[case.case_id]))
+        assert response.status_code == 200
+        content = response.content.decode()
+        assert "Revisão Manual Obrigatória" in content
+        assert "O nome do paciente aparece de formas diferentes" in content
+        assert "Corrija o documento de origem" in content
+        # Falhou antes da reconciliação de procedimento: não há revisão de tipo a fazer.
+        assert "Revisar e confirmar procedimento" not in content
+        assert "correction-exam-type-select" not in content
+
+    def test_closed_identity_ambiguous_keeps_manual_review_notice(self, client) -> None:
+        """Slice 001: após encerramento administrativo o card Resultado Final não fica vazio."""
+        client, user = _nir_client(client)
+        reason_text = (
+            "Identidade do paciente não determinada com segurança no documento. "
+            "O CNS do paciente está inválido ou divergente no cabeçalho (deve ter 15 dígitos). "
+            "Corrija o documento de origem e envie novamente; este caso pode ser encerrado."
+        )
+        case = Case.objects.create(
+            created_by=user,
+            agency_record_number="IDENT-AMB-002",
+            status=CaseStatus.FAILED,
+            patient_identity_status="ambiguous",
+            suggested_action={
+                "schema_version": "1.1",
+                "language": "pt-BR",
+                "decision": "manual_review_required",
+                "suggestion": "manual_review_required",
+                "reason_code": "patient_identity_ambiguous",
+                "reason_text": reason_text,
+                "evidence": {
+                    "identity_status": "ambiguous",
+                    "identity_name_resolved": True,
+                    "identity_cns_resolved": False,
+                },
+            },
+        )
+        case.administratively_close(
+            user=user,
+            payload={"reason_code": "processing_error", "reason_text": "erro", "previous_status": "FAILED"},
+        )
+        case.save()
+        assert case.status == CaseStatus.CLEANED
+        response = client.get(reverse("intake:closed_case_detail", args=[case.case_id]))
+        assert response.status_code == 200
+        content = response.content.decode()
+        assert "Revisão Manual Obrigatória" in content
+        assert reason_text in content
+
     def test_scope_gated_has_confirm_button(self, client) -> None:
         """Scope-gated case em WAIT_R1_CLEANUP_THUMBS mostra botão Confirmar."""
         client, user = _nir_client(client)

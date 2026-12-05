@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from apps.cases.models import Case, CaseStatus
+from apps.cases.models import Case, CaseEvent, CaseStatus
 from apps.pipeline.llm import RecordingLlmClient, StaticLlmClient
 from apps.pipeline.orchestrator import run_pipeline
 
@@ -213,3 +213,81 @@ class TestLlm1ServiceStripsIdentity:
         assert patient["name"] is None
         assert patient["document_id"] is None
         assert patient["age"] == 45
+
+
+class TestIdentityAmbiguousNotice:
+    """Slice 001 (identity-ambiguous-nir-notice): falha por identidade ambígua
+    publica aviso de revisão manual com motivo acionável, sem PHI e sem mudar
+    o desfecho FAILED/PIPELINE_FAILED (D1–D5)."""
+
+    def _pipeline_failed_events(self, case: Case) -> list[CaseEvent]:
+        return list(CaseEvent.objects.filter(case=case, event_type="PIPELINE_FAILED"))
+
+    def test_ambiguous_identity_publishes_manual_review_notice_for_nir(self, django_user_model) -> None:
+        user = django_user_model.objects.create_user(username="nir-amb-notice", password="pw")
+        divergent = HEADER_TEXT + "\n" + HEADER_TEXT.replace(NAME, "Outra Pessoa Teste")
+        case = _make_case(user, extracted_text=divergent)
+        client = RecordingLlmClient(responses=[_llm1_response(), _llm2_response(str(case.case_id))])
+
+        run_pipeline(case.case_id, llm_client=client, llm1_system_prompt="sp1", llm1_user_template="ut1")
+
+        assert client.calls == []
+        reloaded = Case.objects.get(case_id=case.case_id)
+        assert reloaded.status == CaseStatus.FAILED
+
+        notice = reloaded.suggested_action
+        assert isinstance(notice, dict)
+        assert notice["decision"] == "manual_review_required"
+        assert notice["suggestion"] == "manual_review_required"
+        assert notice["reason_code"] == "patient_identity_ambiguous"
+        reason_text = str(notice["reason_text"])
+        assert "nome" in reason_text.lower()
+        assert "corrija" in reason_text.lower()
+        assert notice["evidence"] == {
+            "identity_status": "ambiguous",
+            "identity_name_resolved": False,
+            "identity_cns_resolved": True,
+        }
+        # PI-10/D8: nenhum valor de identidade no payload publicado ao NIR.
+        dumped = json.dumps(notice, ensure_ascii=False)
+        assert NAME not in dumped
+        assert "Outra Pessoa Teste" not in dumped
+        assert CNS not in dumped
+
+        failed = self._pipeline_failed_events(reloaded)
+        assert len(failed) == 1
+        assert failed[0].payload["error_code"] == "PatientIdentityError"
+
+    def test_ambiguous_cns_notice_points_to_cns_field(self, django_user_model) -> None:
+        user = django_user_model.objects.create_user(username="nir-amb-cns", password="pw")
+        cns_14 = CNS[:-1]  # 14 dígitos: consistente, mas tamanho inválido (padrão prod 5145485)
+        case = _make_case(user, extracted_text=HEADER_TEXT.replace(CNS, cns_14))
+        client = RecordingLlmClient(responses=[_llm1_response(), _llm2_response(str(case.case_id))])
+
+        run_pipeline(case.case_id, llm_client=client, llm1_system_prompt="sp1", llm1_user_template="ut1")
+
+        assert client.calls == []
+        reloaded = Case.objects.get(case_id=case.case_id)
+        assert reloaded.status == CaseStatus.FAILED
+        notice = reloaded.suggested_action
+        assert isinstance(notice, dict)
+        assert notice["reason_code"] == "patient_identity_ambiguous"
+        reason_text = str(notice["reason_text"])
+        assert "CNS" in reason_text
+        assert "15" in reason_text
+        assert notice["evidence"]["identity_name_resolved"] is True
+        assert notice["evidence"]["identity_cns_resolved"] is False
+        assert NAME not in json.dumps(notice, ensure_ascii=False)
+        assert cns_14 not in json.dumps(notice, ensure_ascii=False)
+
+    def test_generic_failure_does_not_publish_identity_notice(self, django_user_model) -> None:
+        user = django_user_model.objects.create_user(username="nir-generic-fail", password="pw")
+        case = _make_case(user, extracted_text=HEADER_TEXT)
+        client = StaticLlmClient(response_text="not json at all")
+
+        run_pipeline(case.case_id, llm_client=client, llm1_system_prompt="sp1", llm1_user_template="ut1")
+
+        reloaded = Case.objects.get(case_id=case.case_id)
+        assert reloaded.status == CaseStatus.FAILED
+        assert not reloaded.suggested_action
+        assert self._pipeline_failed_events(reloaded)

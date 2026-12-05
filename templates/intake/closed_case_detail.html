@@ -209,6 +209,11 @@
     {% if result_info.reason %}
     <p class="mb-0"><strong>Motivo:</strong> {{ result_info.reason }}</p>
     {% endif %}
+  {% elif result_info.type == "manual_review_required" %}
+    <div class="d-flex align-items-center gap-3 mb-3">
+      <span class="badge bg-warning text-dark fs-6 px-3 py-2">⚠ Revisão Manual Obrigatória</span>
+    </div>
+    <p class="mb-0">{{ result_info.reason_text }}</p>
   {% elif result_info.type == "failed" %}
     <div class="d-flex align-items-center gap-3 mb-3">
       <span class="badge bg-danger fs-6 px-3 py-2">✗ Falha no Processamento</span>

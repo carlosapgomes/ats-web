@@ -76,7 +76,18 @@ class PatientIdentity:
 
 
 class PatientIdentityError(RuntimeError):
-    """Preparação da identidade falhou; envio ao LLM deve ser bloqueado."""
+    """Preparação da identidade falhou; envio ao LLM deve ser bloqueado.
+
+    Atributos preenchidos por ``require_maskable`` (só status e booleanos,
+    nunca valores — PI-10/D8) para que o handler de falha publique um aviso
+    de revisão manual acionável ao NIR sem reler o banco: no momento do
+    ``raise`` os campos ``patient_identity_*`` podem ainda não estar
+    persistidos (derivação sob demanda em ``_resolve_patient_identity``).
+    """
+
+    identity_status: str | None = None
+    identity_name_resolved: bool = False
+    identity_cns_resolved: bool = False
 
 
 class PatientIdentityLeakError(PatientIdentityError):
@@ -139,9 +150,56 @@ def identity_from_stored_fields(
 def require_maskable(identity: PatientIdentity) -> None:
     """Falha fechado quando a identidade é ambígua ou a extração falhou (PI-09)."""
     if identity.status in ("ambiguous", "failed"):
-        raise PatientIdentityError(
+        error = PatientIdentityError(
             f"Identidade do paciente não mascarável (status={identity.status}); envio ao LLM bloqueado."
         )
+        error.identity_status = identity.status
+        error.identity_name_resolved = identity.name is not None
+        error.identity_cns_resolved = identity.cns is not None
+        raise error
+
+
+# Reason code do aviso de revisão manual publicado quando a identidade é
+# ambígua (change identity-ambiguous-nir-notice, D2). Fora de
+# ``EXAM_TYPE_CORRECTION_ELIGIBLE_REASON_CODES``: trocar o tipo de exame não
+# resolve identidade.
+PATIENT_IDENTITY_AMBIGUOUS_REASON_CODE = "patient_identity_ambiguous"
+
+_IDENTITY_NOTICE_PREFIX = (
+    "Identidade do paciente não determinada com segurança no documento. "
+    "Por privacidade, a análise automática não foi executada. "
+)
+_IDENTITY_NOTICE_NAME_DETAIL = "O nome do paciente aparece de formas diferentes ou não foi reconhecido no cabeçalho. "
+_IDENTITY_NOTICE_CNS_DETAIL = "O CNS do paciente está inválido ou divergente no cabeçalho (deve ter 15 dígitos). "
+_IDENTITY_NOTICE_SUFFIX = "Corrija o documento de origem e envie novamente; este caso pode ser encerrado."
+
+
+def build_patient_identity_review_payload(*, name_resolved: bool, cns_resolved: bool) -> dict[str, object]:
+    """Payload ``manual_review_required`` para identidade ambígua (D2/D4/D5).
+
+    Mesmo formato do gate de regulação (schema 1.1); ``reason_text`` varia
+    conforme o campo não resolvido para orientar a correção do documento.
+    Nunca carrega nome/CNS — apenas status e booleanos (PI-10/D8).
+    """
+    if not name_resolved:
+        detail = _IDENTITY_NOTICE_NAME_DETAIL
+    elif not cns_resolved:
+        detail = _IDENTITY_NOTICE_CNS_DETAIL
+    else:
+        detail = ""
+    return {
+        "schema_version": "1.1",
+        "language": "pt-BR",
+        "decision": "manual_review_required",
+        "suggestion": "manual_review_required",
+        "reason_code": PATIENT_IDENTITY_AMBIGUOUS_REASON_CODE,
+        "reason_text": f"{_IDENTITY_NOTICE_PREFIX}{detail}{_IDENTITY_NOTICE_SUFFIX}",
+        "evidence": {
+            "identity_status": "ambiguous",
+            "identity_name_resolved": name_resolved,
+            "identity_cns_resolved": cns_resolved,
+        },
+    }
 
 
 def mask_patient_identity(text: str, identity: PatientIdentity) -> str:
