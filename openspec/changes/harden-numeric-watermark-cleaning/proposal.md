@@ -83,7 +83,12 @@ limitações estão no design.
 
 ## Status
 
-Proposta criada; implementação não iniciada. O relatório excepcional de
-três dígitos não foi inspecionado nesta investigação; sua necessidade é
-coberta inicialmente por fixtures sintéticas, sem afirmar validação de
-layout desse exemplar.
+S1 implementado e aceito em 2026-12-05 via `/slice-loop`, com uma revisão
+independente (`Merge verdict: OK`, sem achados), gate global de 4855 testes
+e rerun focado do coordenador de 111 testes. Worker
+`opencode-go/deepseek-v4.1-flash:max`; reviewer
+`openai-codex/gpt-6.1-terra:high`. Detalhes e evidências em `tasks.md`.
+
+O relatório excepcional de três dígitos não foi inspecionado; sua
+necessidade é coberta por fixtures sintéticas, sem afirmar validação real
+desse exemplar. Sem mudança no HMD, reparação histórica, archive ou deploy.

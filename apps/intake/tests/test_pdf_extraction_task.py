@@ -906,3 +906,72 @@ class TestExecutePdfExtractionRegulationGate:
 
         case = Case.objects.get(case_id=case.case_id)
         assert case.regulation_days_on_screen is None
+
+
+# ── Test: execute_pdf_extraction — limpeza real até a persistência (R6) ──
+
+
+_REAL_CLEANING_REPORT_TEXT = "\n".join(
+    [
+        "RELATORIO DE OCORRENCIAS",
+        "Governo do Estado da Bahia",
+        "Secretaria da Saude do Estado",
+        "Central Estadual de Regulacao",
+        "Maria Clara Souza Teste - Idade: 45a.  - Sexo Feminino - Raca/Cor Parda",
+        "Paciente:",
+        "Abertura:",
+        "01/05/2026",
+        "CNS: 700123456789012",
+        "Nome Social:",
+        "Central. Reg.:",
+        "Codigo: 98765",
+        "Motivo da Solicitacao: EDA diagnostica",
+        "Dias em tela: 12",
+        "321",
+        "321 321",
+        "Resumo Clinico: Paciente de 45 anos, sem comorbidades, em investigacao.",
+        *(["Exame em 15/09/2026"] * 11),
+        "Texto de preenchimento para atingir o minimo de caracteres exigido. " * 20,
+    ]
+)
+"""Relatório SESAB sintético com identidade, registro, datas 11x e marca 3+."""
+
+
+@pytest.mark.django_db
+class TestExecutePdfExtractionRealWatermarkCleaning:
+    """R6: a limpeza real preserva datas até o texto persistido no Case."""
+
+    def test_persists_dates_and_identity_with_real_cleaning(self, user, monkeypatch) -> None:
+        """Sem mock da limpeza: texto, registro, identidade, dias, estado e enqueue."""
+        from apps.intake.tasks import execute_pdf_extraction
+
+        monkeypatch.setattr(
+            "apps.intake.pdf_utils.extract_pdf_text",
+            lambda _path: _REAL_CLEANING_REPORT_TEXT,
+        )
+        pipeline_calls: list[tuple[object, ...]] = []
+        monkeypatch.setattr(
+            "apps.pipeline.tasks.enqueue_pipeline",
+            lambda case_id: pipeline_calls.append((case_id,)),
+        )
+
+        case = _make_case_at_r1_ack(user)
+        execute_pdf_extraction(str(case.case_id))
+
+        stored = Case.objects.get(case_id=case.case_id)
+        extracted_text = stored.extracted_text or ""
+        watermark_lines = [
+            line for line in extracted_text.splitlines() if line.strip() and set(line.split()) == {"321"}
+        ]
+        assert extracted_text.count("15/09/2026") == 11
+        assert watermark_lines == []
+        assert "CNS: 700123456789012" in extracted_text
+        assert "Dias em tela: 12" in extracted_text
+        assert stored.agency_record_number == "98765"
+        assert stored.patient_identity_name == "Maria Clara Souza Teste"
+        assert stored.patient_identity_cns == "700123456789012"
+        assert stored.patient_identity_status == "extracted"
+        assert stored.regulation_days_on_screen == 12
+        assert stored.status == CaseStatus.LLM_STRUCT
+        assert len(pipeline_calls) == 1
+        assert pipeline_calls[0][0] == stored.case_id

@@ -4,7 +4,7 @@
 
 - **Change:** `harden-numeric-watermark-cleaning`.
 - **Task:** S1 em `../tasks.md`.
-- **Estado:** pendente; implementação não autorizada pela criação da proposta.
+- **Estado:** implementado e aceito em 2026-12-05 via `/slice-loop`, revisão 1 `OK` sem achados.
 - **Entrega vertical:** relatório extraído → limpeza real 3+ por linhas →
   `Case.extracted_text` com datas/valores intactos → encaminhamento existente.
 
@@ -127,15 +127,19 @@ openspec validate harden-numeric-watermark-cleaning --strict --no-interactive
 
 ## Acceptance criteria
 
-- [ ] R1: marcas estruturais 3+ removidas; frequência/banda única insuficientes.
-- [ ] R2: datas das quatro formas e números inline intactos mesmo 11×.
-- [ ] R3: proteções independem de nomeação; linhas protegidas não contam.
-- [ ] R4: assinatura/registro/fallback/whitespace e identidade sem regressão.
-- [ ] R5: PDF gerado passa; dublê garante separação sem newline do provedor.
-- [ ] R6: texto, registro, identidade, dias, estado e enqueue conferidos após persistência real.
-- [ ] R7: diff restrito ao contrato, sem dependência do HMD ou mudanças sensíveis.
-- [ ] RED funcional e GREEN documentados; focused/global gates executados.
-- [ ] Limitações de recall, amostras e recuperação histórica explicitadas.
+- [x] R1: marcas estruturais 3+ removidas; frequência/banda única insuficientes.
+- [x] R2: datas das quatro formas e números inline intactos mesmo 11×.
+- [x] R3: proteções independem de nomeação; linhas protegidas não contam.
+- [x] R4: assinatura/registro/fallback/whitespace e identidade sem regressão.
+- [x] R5: PDF gerado passa; dublê garante separação sem newline do provedor.
+- [x] R6: texto, registro, identidade, dias, estado e enqueue conferidos após persistência real.
+- [x] R7: diff restrito ao contrato, sem dependência do HMD ou mudanças sensíveis.
+- [x] RED funcional e GREEN documentados; focused/global gates executados.
+- [x] Limitações de recall, amostras e recuperação histórica explicitadas.
+
+Aceitação: 4855 testes no gate global; 111 no rerun focado do coordenador.
+Revisão independente somente-leitura, uma rodada, zero mutação no snapshot.
+Evidências: `/tmp/ats-web-watermark-slice-loop-b3bz5h8h/slice-001-delivery-report.md`.
 
 ## Escalation conditions
 
