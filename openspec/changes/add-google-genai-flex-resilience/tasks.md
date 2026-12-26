@@ -17,7 +17,7 @@
 - [x] S3 — Orquestrador Flex resiliente, checkpoint `LLM_SUGGEST`, `Schedule.ONCE` e eventos na trilha
   Contract: slices/slice-003-orchestrator-flex-resilience-and-checkpoint.md
 
-- [ ] S4 — Recuperação de casos presos (`recover_stale_llm_cases` + management command)
+- [x] S4 — Recuperação de casos presos (`recover_stale_llm_cases` + management command)
   Contract: slices/slice-004-recover-stale-llm-cases.md
 
 ## 2. Gate final (uma vez após todos os slices)

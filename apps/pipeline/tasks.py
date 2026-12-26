@@ -59,6 +59,70 @@ def execute_pipeline(case_id_str: str) -> None:
     run_pipeline(uuid.UUID(case_id_str))
 
 
+def _resolve_flex_timeout_seconds() -> int:
+    from django.conf import settings
+
+    raw = getattr(settings, "GEMINI_FLEX_TIMEOUT_SECONDS", 420)
+    if isinstance(raw, bool):
+        return 420
+    try:
+        parsed = int(raw)
+    except (TypeError, ValueError):
+        return 420
+    return parsed if parsed > 0 else 420
+
+
+def recover_stale_llm_cases(*, now: datetime | None = None) -> list[uuid.UUID]:
+    """Re-enqueue eligible stale cases stuck in LLM_STRUCT or LLM_SUGGEST.
+
+    Excludes CLEANED/other statuses, cases awaiting manual review, cases inside
+    the active Flex timeout window, cases holding a valid lock, and cases with
+    a pending retry/recovery Schedule.
+    """
+    from datetime import timedelta
+
+    from django.db.models import Q
+    from django.utils import timezone
+    from django_q.models import Schedule
+
+    from apps.cases.models import Case, CaseStatus
+
+    reference_now = now if now is not None else timezone.now()
+    cutoff = reference_now - timedelta(seconds=_resolve_flex_timeout_seconds() + 120)
+
+    candidates = list(
+        Case.objects.filter(
+            status__in=[CaseStatus.LLM_STRUCT, CaseStatus.LLM_SUGGEST],
+            updated_at__lt=cutoff,
+        )
+        .filter(Q(locked_until__isnull=True) | Q(locked_until__lte=reference_now))
+        .order_by("updated_at", "case_id")
+        .values_list("case_id", "suggested_action")
+    )
+
+    eligible_ids: list[uuid.UUID] = [
+        case_id
+        for case_id, suggested_action in candidates
+        if not (isinstance(suggested_action, dict) and suggested_action.get("decision") == "manual_review_required")
+    ]
+    if not eligible_ids:
+        return []
+
+    schedule_names = [
+        *(f"llm-flex-retry:{case_id}" for case_id in eligible_ids),
+        *(f"slice006-recovery:{case_id}" for case_id in eligible_ids),
+    ]
+    pending_schedules = set(Schedule.objects.filter(name__in=schedule_names).values_list("name", flat=True))
+
+    recovered: list[uuid.UUID] = []
+    for case_id in eligible_ids:
+        if f"llm-flex-retry:{case_id}" in pending_schedules or f"slice006-recovery:{case_id}" in pending_schedules:
+            continue
+        enqueue_pipeline(case_id)
+        recovered.append(case_id)
+    return recovered
+
+
 def generate_periodic_summary(now_utc: datetime | None = None) -> SupervisorSummary:
     """Generate a periodic supervisor summary for the last completed window.
 
