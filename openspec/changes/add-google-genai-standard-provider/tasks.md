@@ -13,7 +13,7 @@
 - [x] S1 — Cliente `GoogleGenAIClient`, erros `LlmError` (`httpx`/`httpx2`), normalizador Gemini V4 e factories unificadas
   Contract: slices/slice-001-gemini-client-and-schema-normalizer.md
 
-- [ ] S2 — Segredos `*_FILE` compartilhados, settings fail-closed em produção e Docker Compose
+- [x] S2 — Segredos `*_FILE` compartilhados, settings fail-closed em produção e Docker Compose
   Contract: slices/slice-002-settings-fail-closed-and-compose.md
 
 - [ ] S3 — Metadados técnicos `Case.llm_execution_metadata`, payloads `LLM1_OK`/`LLM2_OK` e comando `manage.py llm_check`

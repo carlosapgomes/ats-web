@@ -5,43 +5,11 @@ or individual DB_* environment variables with Docker/K8s secrets support.
 """
 
 import os
-from pathlib import Path
 from typing import Any
 
 import dj_database_url
-from django.core.exceptions import ImproperlyConfigured
 
-
-def _environment_or_file(name: str, default: str | None = None) -> str:
-    """Read *name* from the environment or, as a fallback, from the file
-    pointed to by ``{name}_FILE`` (Docker secret / K8s projected volume).
-
-    Returns:
-        The secret value.
-
-    Raises:
-        ImproperlyConfigured: when neither the variable nor the file is
-            available, the file cannot be read, or the file is empty.
-    """
-    # Check _FILE first: file-based secrets are more secure and take precedence.
-    file_path = os.environ.get(f"{name}_FILE")
-    if file_path:
-        try:
-            secret = Path(file_path).read_text(encoding="utf-8").strip()
-        except OSError as exc:
-            raise ImproperlyConfigured(f"Não foi possível ler o segredo em {file_path}.") from exc
-        if not secret:
-            raise ImproperlyConfigured(f"O arquivo indicado por {name}_FILE está vazio.")
-        return secret
-
-    value = os.environ.get(name)
-    if value:
-        return value
-
-    if default is not None:
-        return default
-
-    return ""
+from config.settings.secrets import _environment_or_file as _environment_or_file
 
 
 def get_db_config(

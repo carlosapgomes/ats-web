@@ -32,9 +32,6 @@ services:
       CPRE_INTAKE_ENABLED: ${CPRE_INTAKE_ENABLED:-false}
       APP_DISPLAY_NAME: ${APP_DISPLAY_NAME:-ATS Web}
       CSRF_TRUSTED_ORIGINS: ${CSRF_TRUSTED_ORIGINS:-}
-      OPENAI_API_KEY: ${OPENAI_API_KEY:?Set OPENAI_API_KEY}
-      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o}
-      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com/v1}
       # Transactional email (SMTP) + account-action base URLs (Slice 003)
       EMAIL_BACKEND: ${EMAIL_BACKEND:-django.core.mail.backends.smtp.EmailBackend}
       EMAIL_HOST: ${EMAIL_HOST:-smtp.example.invalid}
@@ -65,9 +62,20 @@ services:
       INTRANET_IP_RANGE: ${INTRANET_IP_RANGE:-}
       APP_DISPLAY_NAME: ${APP_DISPLAY_NAME:-ATS Web}
       CSRF_TRUSTED_ORIGINS: ${CSRF_TRUSTED_ORIGINS:-}
-      OPENAI_API_KEY: ${OPENAI_API_KEY:?Set OPENAI_API_KEY}
+      LLM_PROVIDER: ${LLM_PROVIDER:-openai}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_API_KEY_FILE: ${OPENAI_API_KEY_FILE:-}
       OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o}
       OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com/v1}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_API_KEY_FILE: ${GEMINI_API_KEY_FILE:-}
+      GOOGLE_API_KEY: ${GOOGLE_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-2.5-flash}
+      LLM1_MODEL: ${LLM1_MODEL:-}
+      LLM2_MODEL: ${LLM2_MODEL:-}
+      GEMINI_SERVICE_TIER: ${GEMINI_SERVICE_TIER:-}
+      GEMINI_THINKING_LEVEL: ${GEMINI_THINKING_LEVEL:-}
+      GEMINI_STANDARD_TIMEOUT_SECONDS: ${GEMINI_STANDARD_TIMEOUT_SECONDS:-120}
       # Transactional email (SMTP) + account-action base URLs (Slice 003)
       EMAIL_BACKEND: ${EMAIL_BACKEND:-django.core.mail.backends.smtp.EmailBackend}
       EMAIL_HOST: ${EMAIL_HOST:-smtp.example.invalid}

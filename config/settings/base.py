@@ -5,6 +5,8 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+from config.settings.secrets import _environment_or_file
+
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 
 load_dotenv(BASE_DIR / ".env")
@@ -154,9 +156,24 @@ APP_DISPLAY_NAME = os.environ.get("APP_DISPLAY_NAME", "Regulação")
 
 # LLM Configuration
 LLM_CLIENT_FACTORY = "apps.pipeline.llm.create_openai_client"
-OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
+LLM_PROVIDER = os.environ.get("LLM_PROVIDER", "openai").strip().lower()
+OPENAI_API_KEY = _environment_or_file("OPENAI_API_KEY", default="")
 OPENAI_MODEL = os.environ.get("OPENAI_MODEL", "gpt-4o")
 OPENAI_BASE_URL = os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1")
+GEMINI_API_KEY = _environment_or_file(
+    "GEMINI_API_KEY",
+    default=os.environ.get("GOOGLE_API_KEY", ""),
+)
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+LLM1_MODEL = os.environ.get("LLM1_MODEL", "")
+LLM2_MODEL = os.environ.get("LLM2_MODEL", "")
+GEMINI_SERVICE_TIER = os.environ.get("GEMINI_SERVICE_TIER", "").strip().lower()
+GEMINI_THINKING_LEVEL = os.environ.get("GEMINI_THINKING_LEVEL", "").strip().lower()
+_raw_gemini_timeout = os.environ.get("GEMINI_STANDARD_TIMEOUT_SECONDS", "120").strip()
+try:
+    GEMINI_STANDARD_TIMEOUT_SECONDS: int | str = int(_raw_gemini_timeout)
+except ValueError:
+    GEMINI_STANDARD_TIMEOUT_SECONDS = _raw_gemini_timeout
 
 # django-q2 — async task queue
 Q_CLUSTER = {
