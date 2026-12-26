@@ -55,6 +55,7 @@ services:
       context: .
       dockerfile: Dockerfile
     command: uv run python manage.py qcluster --settings=config.settings.prod
+    mem_limit: ${WORKER_LLM_MEM_LIMIT:-1024m}
     environment:
       DJANGO_SETTINGS_MODULE: config.settings.prod
       DATABASE_URL: postgres://ats_web:${POSTGRES_PASSWORD}@db:5432/ats_web
@@ -76,6 +77,13 @@ services:
       GEMINI_SERVICE_TIER: ${GEMINI_SERVICE_TIER:-}
       GEMINI_THINKING_LEVEL: ${GEMINI_THINKING_LEVEL:-}
       GEMINI_STANDARD_TIMEOUT_SECONDS: ${GEMINI_STANDARD_TIMEOUT_SECONDS:-120}
+      GEMINI_FLEX_TIMEOUT_SECONDS: ${GEMINI_FLEX_TIMEOUT_SECONDS:-420}
+      GEMINI_FLEX_SLA_SECONDS: ${GEMINI_FLEX_SLA_SECONDS:-900}
+      GEMINI_FLEX_FALLBACK_TO_STANDARD: ${GEMINI_FLEX_FALLBACK_TO_STANDARD:-true}
+      CASE_LOCK_LEASE_SECONDS_LLM: ${CASE_LOCK_LEASE_SECONDS_LLM:-600}
+      Q_CLUSTER_LLM_WORKERS: ${Q_CLUSTER_LLM_WORKERS:-4}
+      Q_CLUSTER_LLM_TIMEOUT: ${Q_CLUSTER_LLM_TIMEOUT:-1080}
+      Q_CLUSTER_LLM_RETRY: ${Q_CLUSTER_LLM_RETRY:-1200}
       # Transactional email (SMTP) + account-action base URLs (Slice 003)
       EMAIL_BACKEND: ${EMAIL_BACKEND:-django.core.mail.backends.smtp.EmailBackend}
       EMAIL_HOST: ${EMAIL_HOST:-smtp.example.invalid}

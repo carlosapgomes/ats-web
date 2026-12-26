@@ -167,13 +167,31 @@ GEMINI_API_KEY = _environment_or_file(
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
 LLM1_MODEL = os.environ.get("LLM1_MODEL", "")
 LLM2_MODEL = os.environ.get("LLM2_MODEL", "")
+
+
+def _parse_int_env(name: str, default: str) -> int | str:
+    """Parse an integer env var, preserving invalid raw strings for prod validation."""
+    raw = os.environ.get(name, default).strip()
+    try:
+        return int(raw)
+    except ValueError:
+        return raw
+
+
 GEMINI_SERVICE_TIER = os.environ.get("GEMINI_SERVICE_TIER", "").strip().lower()
 GEMINI_THINKING_LEVEL = os.environ.get("GEMINI_THINKING_LEVEL", "").strip().lower()
-_raw_gemini_timeout = os.environ.get("GEMINI_STANDARD_TIMEOUT_SECONDS", "120").strip()
-try:
-    GEMINI_STANDARD_TIMEOUT_SECONDS: int | str = int(_raw_gemini_timeout)
-except ValueError:
-    GEMINI_STANDARD_TIMEOUT_SECONDS = _raw_gemini_timeout
+GEMINI_STANDARD_TIMEOUT_SECONDS: int | str = _parse_int_env("GEMINI_STANDARD_TIMEOUT_SECONDS", "120")
+GEMINI_FLEX_TIMEOUT_SECONDS: int | str = _parse_int_env("GEMINI_FLEX_TIMEOUT_SECONDS", "420")
+GEMINI_FLEX_SLA_SECONDS: int | str = _parse_int_env("GEMINI_FLEX_SLA_SECONDS", "900")
+GEMINI_FLEX_FALLBACK_TO_STANDARD: bool = os.environ.get("GEMINI_FLEX_FALLBACK_TO_STANDARD", "true").strip().lower() in (
+    "true",
+    "1",
+    "yes",
+)
+
+Q_CLUSTER_LLM_WORKERS: int | str = _parse_int_env("Q_CLUSTER_LLM_WORKERS", "4")
+Q_CLUSTER_LLM_TIMEOUT: int | str = _parse_int_env("Q_CLUSTER_LLM_TIMEOUT", "1080")
+Q_CLUSTER_LLM_RETRY: int | str = _parse_int_env("Q_CLUSTER_LLM_RETRY", "1200")
 
 # django-q2 — async task queue
 Q_CLUSTER = {
@@ -223,6 +241,7 @@ SUMMARY_TIMEZONE = os.environ.get("SUMMARY_TIMEZONE", TIME_ZONE)
 CASE_LOCK_LEASE_SECONDS = 5 * 60
 # Per-context lease overrides (seconds). Falls back to CASE_LOCK_LEASE_SECONDS.
 CASE_LOCK_LEASE_SECONDS_DOCTOR = 60 * 60
+CASE_LOCK_LEASE_SECONDS_LLM: int | str = _parse_int_env("CASE_LOCK_LEASE_SECONDS_LLM", "600")
 CASE_LOCK_HEARTBEAT_SECONDS = 60
 CASE_LOCK_ACTIVITY_GRACE_SECONDS = 4 * 60
 

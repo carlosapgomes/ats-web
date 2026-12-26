@@ -31,6 +31,13 @@ _CONTROLLED_ENV_KEYS = (
     "GEMINI_SERVICE_TIER",
     "GEMINI_THINKING_LEVEL",
     "GEMINI_STANDARD_TIMEOUT_SECONDS",
+    "GEMINI_FLEX_TIMEOUT_SECONDS",
+    "GEMINI_FLEX_SLA_SECONDS",
+    "GEMINI_FLEX_FALLBACK_TO_STANDARD",
+    "CASE_LOCK_LEASE_SECONDS_LLM",
+    "Q_CLUSTER_LLM_WORKERS",
+    "Q_CLUSTER_LLM_TIMEOUT",
+    "Q_CLUSTER_LLM_RETRY",
     "DATABASE_URL",
     "DB_PASSWORD",
     "DB_PASSWORD_FILE",
@@ -205,6 +212,13 @@ class TestBaseLlmSettings:
             assert base_settings.GEMINI_SERVICE_TIER == ""
             assert base_settings.GEMINI_THINKING_LEVEL == ""
             assert base_settings.GEMINI_STANDARD_TIMEOUT_SECONDS == 120
+            assert base_settings.GEMINI_FLEX_TIMEOUT_SECONDS == 420
+            assert base_settings.GEMINI_FLEX_SLA_SECONDS == 900
+            assert base_settings.GEMINI_FLEX_FALLBACK_TO_STANDARD is True
+            assert base_settings.CASE_LOCK_LEASE_SECONDS_LLM == 600
+            assert base_settings.Q_CLUSTER_LLM_WORKERS == 4
+            assert base_settings.Q_CLUSTER_LLM_TIMEOUT == 1080
+            assert base_settings.Q_CLUSTER_LLM_RETRY == 1200
 
     def test_base_llm_reads_gemini_env_overrides(self, monkeypatch: pytest.MonkeyPatch) -> None:
         with _clean_settings_env(
@@ -215,9 +229,16 @@ class TestBaseLlmSettings:
                 "GEMINI_MODEL": "gemini-2.5-pro",
                 "LLM1_MODEL": "gemini-stage-1",
                 "LLM2_MODEL": "gemini-stage-2",
-                "GEMINI_SERVICE_TIER": "standard",
+                "GEMINI_SERVICE_TIER": "flex",
                 "GEMINI_THINKING_LEVEL": "LOW",
                 "GEMINI_STANDARD_TIMEOUT_SECONDS": "90",
+                "GEMINI_FLEX_TIMEOUT_SECONDS": "360",
+                "GEMINI_FLEX_SLA_SECONDS": "840",
+                "GEMINI_FLEX_FALLBACK_TO_STANDARD": "false",
+                "CASE_LOCK_LEASE_SECONDS_LLM": "540",
+                "Q_CLUSTER_LLM_WORKERS": "6",
+                "Q_CLUSTER_LLM_TIMEOUT": "1000",
+                "Q_CLUSTER_LLM_RETRY": "1150",
             },
         ):
             importlib.reload(base_settings)
@@ -226,9 +247,16 @@ class TestBaseLlmSettings:
             assert base_settings.GEMINI_MODEL == "gemini-2.5-pro"
             assert base_settings.LLM1_MODEL == "gemini-stage-1"
             assert base_settings.LLM2_MODEL == "gemini-stage-2"
-            assert base_settings.GEMINI_SERVICE_TIER == "standard"
+            assert base_settings.GEMINI_SERVICE_TIER == "flex"
             assert base_settings.GEMINI_THINKING_LEVEL == "low"
             assert base_settings.GEMINI_STANDARD_TIMEOUT_SECONDS == 90
+            assert base_settings.GEMINI_FLEX_TIMEOUT_SECONDS == 360
+            assert base_settings.GEMINI_FLEX_SLA_SECONDS == 840
+            assert base_settings.GEMINI_FLEX_FALLBACK_TO_STANDARD is False
+            assert base_settings.CASE_LOCK_LEASE_SECONDS_LLM == 540
+            assert base_settings.Q_CLUSTER_LLM_WORKERS == 6
+            assert base_settings.Q_CLUSTER_LLM_TIMEOUT == 1000
+            assert base_settings.Q_CLUSTER_LLM_RETRY == 1150
 
 
 class TestProdFailClosedValidation:
@@ -245,7 +273,7 @@ class TestProdFailClosedValidation:
             return prod_mod.validate_prod_settings
 
     @pytest.mark.parametrize("llm_provider", ["openai", "gemini", "OPENAI", " Gemini "])
-    @pytest.mark.parametrize("service_tier", ["", "standard", "STANDARD"])
+    @pytest.mark.parametrize("service_tier", ["", "standard", "STANDARD", "flex", "FLEX"])
     @pytest.mark.parametrize("thinking_level", ["", "minimal", "low", "medium", "high", "HIGH"])
     def test_validate_prod_settings_accepts_valid_combinations(
         self,
@@ -260,6 +288,10 @@ class TestProdFailClosedValidation:
             gemini_service_tier=service_tier,
             gemini_thinking_level=thinking_level,
             gemini_standard_timeout_seconds=120,
+            gemini_flex_timeout_seconds=420,
+            gemini_flex_sla_seconds=900,
+            case_lock_lease_seconds_llm=600,
+            q_cluster_llm_workers=4,
             q_cluster=_valid_q_cluster(),
         )
 
@@ -279,7 +311,7 @@ class TestProdFailClosedValidation:
                 q_cluster=_valid_q_cluster(),
             )
 
-    @pytest.mark.parametrize("invalid_tier", ["flex", "FLEX", "batch", "priority", None, 1])
+    @pytest.mark.parametrize("invalid_tier", ["batch", "priority", None, 1])
     def test_validate_prod_settings_rejects_invalid_service_tier(
         self,
         monkeypatch: pytest.MonkeyPatch,
@@ -311,21 +343,78 @@ class TestProdFailClosedValidation:
                 q_cluster=_valid_q_cluster(),
             )
 
-    @pytest.mark.parametrize("invalid_timeout", [0, -1, -120, "120", "abc", 12.5, True, False, None])
-    def test_validate_prod_settings_rejects_invalid_timeout(
+    @pytest.mark.parametrize("invalid_int", [0, -1, -120, "120", "abc", 12.5, True, False, None])
+    @pytest.mark.parametrize(
+        ("param_name", "match_pattern"),
+        [
+            ("gemini_standard_timeout_seconds", "GEMINI_STANDARD_TIMEOUT_SECONDS"),
+            ("gemini_flex_timeout_seconds", "GEMINI_FLEX_TIMEOUT_SECONDS"),
+            ("gemini_flex_sla_seconds", "GEMINI_FLEX_SLA_SECONDS"),
+            ("case_lock_lease_seconds_llm", "CASE_LOCK_LEASE_SECONDS_LLM"),
+            ("q_cluster_llm_workers", "Q_CLUSTER_LLM_WORKERS"),
+        ],
+    )
+    def test_validate_prod_settings_rejects_invalid_positive_ints(
         self,
         monkeypatch: pytest.MonkeyPatch,
-        invalid_timeout: Any,
+        invalid_int: Any,
+        param_name: str,
+        match_pattern: str,
     ) -> None:
         validate_prod_settings = self._load_validate_fn(monkeypatch)
-        with pytest.raises(ImproperlyConfigured, match="GEMINI_STANDARD_TIMEOUT_SECONDS"):
+        kwargs: dict[str, Any] = {
+            "llm_provider": "gemini",
+            "gemini_service_tier": "flex",
+            "gemini_thinking_level": "",
+            "gemini_standard_timeout_seconds": 120,
+            "gemini_flex_timeout_seconds": 420,
+            "gemini_flex_sla_seconds": 900,
+            "case_lock_lease_seconds_llm": 600,
+            "q_cluster_llm_workers": 4,
+            "q_cluster": _valid_q_cluster(),
+        }
+        kwargs[param_name] = invalid_int
+        with pytest.raises(ImproperlyConfigured, match=match_pattern):
+            validate_prod_settings(**kwargs)
+
+    @pytest.mark.parametrize("lease", [420, 300, 1])
+    def test_validate_prod_settings_rejects_lease_lte_flex_timeout_in_flex_mode(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        lease: int,
+    ) -> None:
+        validate_prod_settings = self._load_validate_fn(monkeypatch)
+        with pytest.raises(ImproperlyConfigured, match="CASE_LOCK_LEASE_SECONDS_LLM"):
             validate_prod_settings(
                 llm_provider="gemini",
-                gemini_service_tier="",
+                gemini_service_tier="flex",
                 gemini_thinking_level="",
-                gemini_standard_timeout_seconds=invalid_timeout,
+                gemini_standard_timeout_seconds=120,
+                gemini_flex_timeout_seconds=420,
+                gemini_flex_sla_seconds=900,
+                case_lock_lease_seconds_llm=lease,
+                q_cluster_llm_workers=4,
                 q_cluster=_valid_q_cluster(),
             )
+
+    @pytest.mark.parametrize("service_tier", ["", "standard"])
+    def test_validate_prod_settings_allows_lease_lte_flex_timeout_outside_flex_mode(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        service_tier: str,
+    ) -> None:
+        validate_prod_settings = self._load_validate_fn(monkeypatch)
+        validate_prod_settings(
+            llm_provider="gemini",
+            gemini_service_tier=service_tier,
+            gemini_thinking_level="",
+            gemini_standard_timeout_seconds=120,
+            gemini_flex_timeout_seconds=420,
+            gemini_flex_sla_seconds=900,
+            case_lock_lease_seconds_llm=300,
+            q_cluster_llm_workers=4,
+            q_cluster=_valid_q_cluster(),
+        )
 
     @pytest.mark.parametrize(
         ("target", "timeout", "retry"),
@@ -372,18 +461,62 @@ class TestProdFailClosedValidation:
                 prod_settings = importlib.import_module("config.settings.prod")
             assert prod_settings.LLM_PROVIDER == "openai"
             assert prod_settings.DATABASES == {"default": {}}
+            llm_cluster = prod_settings.Q_CLUSTER["ALT_CLUSTERS"]["llm"]
+            assert llm_cluster["workers"] == 4
+            assert llm_cluster["timeout"] == 1080
+            assert llm_cluster["retry"] == 1200
+
+    def test_prod_reload_with_valid_flex_env_succeeds(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        with _clean_settings_env(
+            monkeypatch,
+            {
+                "LLM_PROVIDER": "gemini",
+                "GEMINI_SERVICE_TIER": "flex",
+                "GEMINI_FLEX_TIMEOUT_SECONDS": "420",
+                "GEMINI_FLEX_SLA_SECONDS": "900",
+                "CASE_LOCK_LEASE_SECONDS_LLM": "600",
+                "Q_CLUSTER_LLM_WORKERS": "5",
+                "Q_CLUSTER_LLM_TIMEOUT": "1100",
+                "Q_CLUSTER_LLM_RETRY": "1250",
+            },
+        ):
+            importlib.reload(base_settings)
+            if "config.settings.prod" in sys.modules:
+                prod_settings = importlib.reload(sys.modules["config.settings.prod"])
+            else:
+                prod_settings = importlib.import_module("config.settings.prod")
+            assert prod_settings.GEMINI_SERVICE_TIER == "flex"
+            llm_cluster = prod_settings.Q_CLUSTER["ALT_CLUSTERS"]["llm"]
+            assert llm_cluster["workers"] == 5
+            assert llm_cluster["timeout"] == 1100
+            assert llm_cluster["retry"] == 1250
 
     @pytest.mark.parametrize(
         "env_overrides",
         [
             {"LLM_PROVIDER": "anthropic"},
             {"LLM_PROVIDER": ""},
-            {"GEMINI_SERVICE_TIER": "flex"},
+            {"GEMINI_SERVICE_TIER": "batch"},
+            {"GEMINI_SERVICE_TIER": "flex", "CASE_LOCK_LEASE_SECONDS_LLM": "420"},
+            {"GEMINI_SERVICE_TIER": "flex", "CASE_LOCK_LEASE_SECONDS_LLM": "300"},
             {"GEMINI_THINKING_LEVEL": "ultra"},
             {"GEMINI_STANDARD_TIMEOUT_SECONDS": "0"},
             {"GEMINI_STANDARD_TIMEOUT_SECONDS": "-10"},
             {"GEMINI_STANDARD_TIMEOUT_SECONDS": "not-an-int"},
             {"GEMINI_STANDARD_TIMEOUT_SECONDS": "12.5"},
+            {"GEMINI_FLEX_TIMEOUT_SECONDS": "0"},
+            {"GEMINI_FLEX_TIMEOUT_SECONDS": "abc"},
+            {"GEMINI_FLEX_SLA_SECONDS": "0"},
+            {"GEMINI_FLEX_SLA_SECONDS": "abc"},
+            {"CASE_LOCK_LEASE_SECONDS_LLM": "0"},
+            {"CASE_LOCK_LEASE_SECONDS_LLM": "abc"},
+            {"Q_CLUSTER_LLM_WORKERS": "0"},
+            {"Q_CLUSTER_LLM_WORKERS": "abc"},
+            {"Q_CLUSTER_LLM_TIMEOUT": "0"},
+            {"Q_CLUSTER_LLM_TIMEOUT": "abc"},
+            {"Q_CLUSTER_LLM_RETRY": "1080"},
+            {"Q_CLUSTER_LLM_RETRY": "900"},
+            {"Q_CLUSTER_LLM_RETRY": "abc"},
         ],
     )
     def test_prod_reload_fails_closed_for_invalid_env_settings(

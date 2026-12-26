@@ -41,6 +41,7 @@ class CaseLockResult:
 
 _CONTEXT_LEASE_SETTINGS: dict[str, str] = {
     "doctor_decision": "CASE_LOCK_LEASE_SECONDS_DOCTOR",
+    "worker_llm": "CASE_LOCK_LEASE_SECONDS_LLM",
 }
 
 
@@ -426,6 +427,131 @@ def expire_stale_locks_for_statuses(
         lock_role="",
     )
     return count
+
+
+def claim_worker_case_lock(
+    *,
+    case_id: uuid.UUID,
+    allowed_statuses: Iterable[CaseStatus],
+    context: str = "worker_llm",
+    lease_seconds: int | None = None,
+) -> CaseLockResult:
+    """Atomically claim a system lease on a Case for background LLM execution."""
+    seconds = _get_lease_seconds(lease_seconds, context=context)
+    now = timezone.now()
+    token = uuid.uuid4()
+    locked_until = now + timedelta(seconds=seconds)
+    allowed = {str(status) for status in allowed_statuses}
+
+    with transaction.atomic():
+        case = Case.objects.select_for_update().get(pk=case_id)
+
+        if str(case.status) not in allowed:
+            return CaseLockResult(
+                acquired=False,
+                reason=f"Caso não está em status permitido ({case.status}).",
+            )
+
+        if case.locked_until is not None and case.locked_until > now:
+            return CaseLockResult(
+                acquired=False,
+                reason="Caso já possui reserva ativa.",
+                locked_by_display=case.locked_by.display_name if case.locked_by else "",
+                locked_until=case.locked_until,
+            )
+
+        case.locked_by = None
+        case.locked_at = now
+        case.locked_until = locked_until
+        case.lock_token = token
+        case.lock_context = context
+        case.lock_role = "system"
+        case.save(
+            update_fields=[
+                "locked_by",
+                "locked_at",
+                "locked_until",
+                "lock_token",
+                "lock_context",
+                "lock_role",
+            ]
+        )
+
+    return CaseLockResult(
+        acquired=True,
+        token=token,
+        locked_until=locked_until,
+    )
+
+
+def renew_worker_case_lock(
+    *,
+    case_id: uuid.UUID,
+    token: uuid.UUID,
+    context: str = "worker_llm",
+    lease_seconds: int | None = None,
+) -> bool:
+    """Extend an active worker system lease when the token and context match."""
+    seconds = _get_lease_seconds(lease_seconds, context=context)
+    now = timezone.now()
+    locked_until = now + timedelta(seconds=seconds)
+
+    with transaction.atomic():
+        case = Case.objects.select_for_update().get(pk=case_id)
+
+        if (
+            case.locked_by is not None
+            or case.locked_until is None
+            or case.locked_until <= now
+            or case.lock_token is None
+            or case.lock_token != token
+            or case.lock_context != context
+            or case.lock_role != "system"
+        ):
+            return False
+
+        case.locked_at = now
+        case.locked_until = locked_until
+        case.save(update_fields=["locked_at", "locked_until"])
+
+    return True
+
+
+def release_worker_case_lock(
+    *,
+    case_id: uuid.UUID,
+    token: uuid.UUID,
+) -> bool:
+    """Release a worker system lease when the matching token is held."""
+    with transaction.atomic():
+        case = Case.objects.select_for_update().get(pk=case_id)
+
+        if (
+            case.locked_by is not None
+            or case.lock_role != "system"
+            or case.lock_token is None
+            or case.lock_token != token
+        ):
+            return False
+
+        case.locked_by = None
+        case.locked_at = None
+        case.locked_until = None
+        case.lock_token = None
+        case.lock_context = ""
+        case.lock_role = ""
+        case.save(
+            update_fields=[
+                "locked_by",
+                "locked_at",
+                "locked_until",
+                "lock_token",
+                "lock_context",
+                "lock_role",
+            ]
+        )
+
+    return True
 
 
 # ── Post-schedule intercurrence constants ──────────────────────────────
