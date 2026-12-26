@@ -25,6 +25,30 @@ def enqueue_pipeline(case_id: uuid.UUID) -> None:
     )
 
 
+def schedule_flex_retry(case_id: uuid.UUID, delay_seconds: int) -> None:
+    """Schedule a one-shot Flex retry via django-q2 on the 'llm' cluster."""
+    from datetime import timedelta
+
+    from django.db import IntegrityError, transaction
+    from django.utils import timezone
+    from django_q.models import Schedule
+    from django_q.tasks import schedule as q_schedule
+
+    schedule_name = f"llm-flex-retry:{case_id}"
+    try:
+        with transaction.atomic():
+            q_schedule(
+                "apps.pipeline.tasks.execute_pipeline",
+                str(case_id),
+                schedule_type=Schedule.ONCE,
+                next_run=timezone.now() + timedelta(seconds=max(0, int(delay_seconds))),
+                name=schedule_name,
+                cluster="llm",
+            )
+    except IntegrityError:
+        return
+
+
 def execute_pipeline(case_id_str: str) -> None:
     """Entry point for django-q2 worker.
 

@@ -18,19 +18,27 @@ import copy
 import json
 import logging
 import uuid
-from collections.abc import Container
+from collections.abc import Callable, Container
 from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Literal, cast
+
+from django.conf import settings
+from django.db import transaction
+from django.utils import timezone
 
 from apps.cases.exam_profiles import require_exam_profile
-from apps.cases.models import Case, CaseStatus, ProcedureType
+from apps.cases.models import Case, CaseEvent, CaseStatus, ProcedureType
 from apps.cases.priority_signals import resolve_priority_signals
-from apps.cases.procedure_review import REVIEW_APPLIED_EVENT, consume_valid_confirmation
+from apps.cases.procedure_review import REVIEW_APPLIED_EVENT, consume_valid_confirmation, latest_confirmation_event
 from apps.cases.procedures import (
     ALLOWED_PROCEDURE_SETS,
     PROCEDURE_CATALOG,
     PROCEDURE_ORDER,
+    get_detected_procedure_types,
     set_detected_procedures,
 )
+from apps.cases.services import claim_worker_case_lock, release_worker_case_lock, renew_worker_case_lock
 from apps.intake.patient_identity import (
     PatientIdentity,
     assert_no_identity_leaks,
@@ -43,6 +51,12 @@ from apps.intake.patient_identity import (
     require_maskable,
 )
 from apps.llm.models import PromptTemplate
+from apps.pipeline.flex_retry import (
+    MIN_FLEX_CALL_BUDGET_SECONDS,
+    compute_flex_call_timeout,
+    compute_remaining_sla,
+    decide_retry_action,
+)
 from apps.pipeline.imaging_evidence import normalize_evidence_text, verify_abdominal_imaging_evidence
 from apps.pipeline.infection_review import (
     INFECTION_EVIDENCE_ARTIFACT_KEY,
@@ -50,7 +64,7 @@ from apps.pipeline.infection_review import (
     serialize_infection_review,
     verify_infection_evidence,
 )
-from apps.pipeline.llm import LlmClient
+from apps.pipeline.llm import LlmClient, LlmError, resolve_llm_provider
 from apps.pipeline.llm1_service_v4 import (
     LLM1_V4_DEFAULT_SYSTEM_PROMPT,
     LLM1_V4_DEFAULT_USER_PROMPT,
@@ -61,6 +75,7 @@ from apps.pipeline.llm2_service_v4 import (
     LLM2_V4_DEFAULT_SYSTEM_PROMPT,
     LLM2_V4_DEFAULT_USER_PROMPT,
     Llm2ServiceV4,
+    Llm2V4Result,
     strictest_global_support,
 )
 from apps.pipeline.persistability import (
@@ -85,6 +100,7 @@ from apps.pipeline.procedure_reconciliation import (
 )
 from apps.pipeline.schemas.adapters import project_v4_to_llm1_shape, requested_procedure_for_type
 from apps.pipeline.scope_detection import detect_procedure_occurrences, detect_requested_procedures_v4
+from apps.pipeline.tasks import schedule_flex_retry
 
 logger = logging.getLogger(__name__)
 
@@ -218,6 +234,247 @@ def project_infection_review(
     return serialize_infection_review(view)
 
 
+class _FlexHaltError(Exception):
+    """Internal control-flow signal when Flex execution stops cleanly (retry scheduled or CLEANED)."""
+
+
+@dataclass
+class _FlexCycleState:
+    started_at: datetime
+    attempts: int = 0
+    standard_attempts: int = 0
+    fallback_active: bool = False
+    completed: bool = False
+    flex_fallback_used: bool = False
+
+    @classmethod
+    def from_metadata(cls, metadata: object, *, now: datetime) -> _FlexCycleState:
+        raw = metadata if isinstance(metadata, dict) else {}
+        flex = raw.get("flex_retry")
+        if not isinstance(flex, dict) or flex.get("completed") is True:
+            return cls(started_at=now)
+        raw_started = flex.get("started_at")
+        if not isinstance(raw_started, str) or not raw_started.strip():
+            return cls(started_at=now)
+        try:
+            parsed = datetime.fromisoformat(raw_started)
+        except ValueError:
+            return cls(started_at=now)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        fallback_active = bool(flex.get("fallback_active", False))
+        return cls(
+            started_at=parsed,
+            attempts=int(flex.get("attempts", 0) or 0),
+            standard_attempts=int(flex.get("standard_attempts", 0) or 0),
+            fallback_active=fallback_active,
+            completed=False,
+            flex_fallback_used=bool(raw.get("flex_fallback_used", False) or fallback_active),
+        )
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "started_at": self.started_at.isoformat(),
+            "attempts": self.attempts,
+            "standard_attempts": self.standard_attempts,
+            "fallback_active": self.fallback_active,
+            "completed": self.completed,
+        }
+
+    def apply_to_metadata(self, metadata: dict[str, object]) -> dict[str, object]:
+        updated = dict(metadata)
+        updated["flex_retry"] = self.to_dict()
+        if self.flex_fallback_used:
+            updated["flex_fallback_used"] = True
+        else:
+            updated.pop("flex_fallback_used", None)
+        return updated
+
+
+def _is_flex_mode_enabled() -> bool:
+    try:
+        provider = resolve_llm_provider()
+    except ValueError:
+        return False
+    tier = str(getattr(settings, "GEMINI_SERVICE_TIER", "") or "").strip().lower()
+    return provider == "gemini" and tier == "flex"
+
+
+def _assert_not_cleaned(case_id: uuid.UUID) -> None:
+    status = Case.objects.filter(pk=case_id).values_list("status", flat=True).first()
+    if status == CaseStatus.CLEANED:
+        raise _FlexHaltError()
+
+
+def _apply_client_overrides(
+    client: LlmClient,
+    *,
+    service_tier: str | None = None,
+    timeout_seconds: int | None = None,
+) -> LlmClient:
+    with_overrides = getattr(client, "with_overrides", None)
+    if callable(with_overrides):
+        return cast(LlmClient, with_overrides(service_tier=service_tier, timeout_seconds=timeout_seconds))
+    return client
+
+
+def _persist_flex_state(
+    *,
+    case: Case,
+    state: _FlexCycleState,
+    event_type: str | None = None,
+    event_payload: dict[str, object] | None = None,
+) -> None:
+    with transaction.atomic():
+        fresh = Case.objects.select_for_update().get(pk=case.case_id)
+        if fresh.status == CaseStatus.CLEANED:
+            raise _FlexHaltError()
+        base_meta = dict(fresh.llm_execution_metadata) if isinstance(fresh.llm_execution_metadata, dict) else {}
+        updated_meta = state.apply_to_metadata(base_meta)
+        fresh.llm_execution_metadata = updated_meta
+        fresh.save(update_fields=["llm_execution_metadata", "updated_at"])
+        if event_type is not None:
+            CaseEvent.objects.create(
+                case=fresh,
+                event_type=event_type,
+                actor=None,
+                actor_type="system",
+                payload=event_payload or {},
+            )
+        case.llm_execution_metadata = updated_meta
+
+
+def _run_flex_stage[T](
+    *,
+    case: Case,
+    stage: Literal["llm1", "llm2"],
+    base_client: LlmClient,
+    state: _FlexCycleState,
+    call_fn: Callable[[LlmClient], T],
+) -> tuple[T, LlmClient]:
+    """Execute one LLM stage under Flex SLA, 2-pass fallback, and Schedule.ONCE retry."""
+    flex_timeout = int(getattr(settings, "GEMINI_FLEX_TIMEOUT_SECONDS", 420))
+    standard_timeout = int(getattr(settings, "GEMINI_STANDARD_TIMEOUT_SECONDS", 120))
+    sla_seconds = int(getattr(settings, "GEMINI_FLEX_SLA_SECONDS", 900))
+    fallback_enabled = bool(getattr(settings, "GEMINI_FLEX_FALLBACK_TO_STANDARD", True))
+
+    for _pass in range(2):
+        _assert_not_cleaned(case.case_id)
+        now = timezone.now()
+        remaining_sla = compute_remaining_sla(started_at=state.started_at, now=now, sla_seconds=sla_seconds)
+
+        if state.fallback_active:
+            stage_client = _apply_client_overrides(
+                base_client,
+                service_tier="standard",
+                timeout_seconds=standard_timeout,
+            )
+            effective_tier: Literal["flex", "standard"] = "standard"
+        elif fallback_enabled and remaining_sla < float(MIN_FLEX_CALL_BUDGET_SECONDS):
+            state.fallback_active = True
+            state.flex_fallback_used = True
+            _persist_flex_state(
+                case=case,
+                state=state,
+                event_type="CASE_LLM_FALLBACK_STANDARD",
+                event_payload={
+                    "stage": stage,
+                    "attempt": state.attempts,
+                    "delay_seconds": 0,
+                    "error_code": "sla_exhausted",
+                    "status_code": None,
+                    "remaining_sla_seconds": round(remaining_sla, 2),
+                },
+            )
+            stage_client = _apply_client_overrides(
+                base_client,
+                service_tier="standard",
+                timeout_seconds=standard_timeout,
+            )
+            effective_tier = "standard"
+        else:
+            call_timeout = compute_flex_call_timeout(
+                flex_timeout_seconds=flex_timeout,
+                remaining_sla=remaining_sla,
+            )
+            current_tier = str(getattr(base_client, "service_tier", "") or "").strip().lower()
+            current_timeout = getattr(base_client, "timeout_seconds", None)
+            if current_tier != "flex" or current_timeout != call_timeout:
+                stage_client = _apply_client_overrides(
+                    base_client,
+                    service_tier="flex",
+                    timeout_seconds=call_timeout,
+                )
+            else:
+                stage_client = base_client
+            effective_tier = "flex"
+
+        try:
+            result = call_fn(stage_client)
+            _assert_not_cleaned(case.case_id)
+            return result, stage_client
+        except LlmError as exc:
+            _assert_not_cleaned(case.case_id)
+            fail_now = timezone.now()
+            remaining_after = compute_remaining_sla(
+                started_at=state.started_at,
+                now=fail_now,
+                sla_seconds=sla_seconds,
+            )
+            decision = decide_retry_action(
+                transient=exc.transient,
+                tier=effective_tier,
+                attempts=state.attempts,
+                standard_attempts=state.standard_attempts,
+                remaining_sla=remaining_after,
+                fallback_enabled=fallback_enabled,
+            )
+            if decision.action == "fallback_standard":
+                state.fallback_active = True
+                state.flex_fallback_used = True
+                _persist_flex_state(
+                    case=case,
+                    state=state,
+                    event_type="CASE_LLM_FALLBACK_STANDARD",
+                    event_payload={
+                        "stage": stage,
+                        "attempt": state.attempts,
+                        "delay_seconds": 0,
+                        "error_code": exc.error_code,
+                        "status_code": exc.status_code,
+                        "remaining_sla_seconds": round(remaining_after, 2),
+                    },
+                )
+                continue
+
+            if decision.action in ("retry_flex", "retry_standard"):
+                state.attempts = decision.next_attempts
+                state.standard_attempts = decision.next_standard_attempts
+                attempt_number = (
+                    decision.next_attempts if decision.action == "retry_flex" else decision.next_standard_attempts
+                )
+                _persist_flex_state(
+                    case=case,
+                    state=state,
+                    event_type="CASE_LLM_RETRY_SCHEDULED",
+                    event_payload={
+                        "stage": stage,
+                        "tier": effective_tier,
+                        "attempt": attempt_number,
+                        "delay_seconds": decision.delay_seconds,
+                        "error_code": exc.error_code,
+                        "status_code": exc.status_code,
+                        "remaining_sla_seconds": round(remaining_after, 2),
+                    },
+                )
+                schedule_flex_retry(case.case_id, decision.delay_seconds)
+                raise _FlexHaltError() from exc
+
+            raise
+
+    raise AssertionError("Unreachable: _run_flex_stage exceeded 2 passes")
+
+
 def run_pipeline(
     case_id: uuid.UUID,
     *,
@@ -240,20 +497,34 @@ def run_pipeline(
     válidos em ``CaseProcedure`` falha de modo explícito/auditável (PIPELINE_FAILED),
     sem cair em perfil singular/EDA nem em prompt 1.1.
     """
-    case = Case.objects.get(case_id=case_id)
-
-    # Use separate stage-specific clients in production mode.
-    # When a single client is injected (tests), use it for both.
-    if llm_client is None:
-        from apps.pipeline.llm import create_llm1_v4_client, create_llm2_v4_client
-
-        client_llm1: LlmClient = create_llm1_v4_client()
-        client_llm2: LlmClient = create_llm2_v4_client()
-    else:
-        client_llm1 = llm_client
-        client_llm2 = llm_client
+    flex_mode = _is_flex_mode_enabled()
+    lock_token: uuid.UUID | None = None
+    if flex_mode:
+        lock_result = claim_worker_case_lock(
+            case_id=case_id,
+            allowed_statuses=(CaseStatus.LLM_STRUCT, CaseStatus.LLM_SUGGEST),
+        )
+        if not lock_result.acquired:
+            logger.info("Skipping pipeline for case %s: %s", case_id, lock_result.reason)
+            return
+        lock_token = lock_result.token
 
     try:
+        case = Case.objects.get(case_id=case_id)
+        if flex_mode and case.status == CaseStatus.CLEANED:
+            return
+
+        # Use separate stage-specific clients in production mode.
+        # When a single client is injected (tests), use it for both.
+        if llm_client is None:
+            from apps.pipeline.llm import create_llm1_v4_client, create_llm2_v4_client
+
+            client_llm1: LlmClient = create_llm1_v4_client()
+            client_llm2: LlmClient = create_llm2_v4_client()
+        else:
+            client_llm1 = llm_client
+            client_llm2 = llm_client
+
         _run_v4_pipeline(
             case=case,
             client_llm1=client_llm1,
@@ -262,13 +533,23 @@ def run_pipeline(
             llm1_user_template=llm1_user_template,
             llm2_system_prompt=llm2_system_prompt,
             llm2_user_template=llm2_user_template,
+            flex_mode=flex_mode,
+            lock_token=lock_token,
         )
+    except _FlexHaltError:
+        return
     except Exception as exc:
         # S1/D7: desfecho auditavel com instancia LIMPA recarregada do banco
         # (nunca regravar o objeto que falhou — pode conter artefato
         # rejeitado). Se o registro tambem falhar, a excecao sai e o worker
         # marca job failure: proibido sucesso falso.
-        _record_pipeline_failure(case_id=case_id, error=exc)
+        _record_pipeline_failure(case_id=case_id, error=exc, skip_if_cleaned=flex_mode)
+    finally:
+        if lock_token is not None:
+            try:
+                release_worker_case_lock(case_id=case_id, token=lock_token)
+            except Exception:
+                logger.exception("Failed to release worker_llm lock for case %s", case_id)
 
 
 # ── V4 pipeline (procedure-neutral — contract 4.0) ──────────────────────────
@@ -464,6 +745,8 @@ def _run_v4_pipeline(
     llm1_user_template: str | None,
     llm2_system_prompt: str | None,
     llm2_user_template: str | None,
+    flex_mode: bool = False,
+    lock_token: uuid.UUID | None = None,
 ) -> None:
     """Pipeline procedure-neutral 4.0 (uma análise conjunta por estágio).
 
@@ -475,6 +758,7 @@ def _run_v4_pipeline(
         Gates de revisão NIR (combined→single, mismatch, unknown) nunca executam
         LLM2.
     """
+    flex_state = _FlexCycleState.from_metadata(case.llm_execution_metadata, now=timezone.now()) if flex_mode else None
     declared = _require_declared_procedures(case)
 
     # ── 0. Identidade local + cópia mascarada (PI-01/PI-03/PI-09) ───────
@@ -487,223 +771,315 @@ def _run_v4_pipeline(
     assert_no_identity_leaks(llm_text, identity)
     masked_counts = count_identity_occurrences(case.extracted_text or "", identity)
 
-    # ── 1. LLM1 4.0 — uma chamada ────────────────────────────────────────
-    if llm1_system_prompt is not None:
-        sp1, sp1_version = llm1_system_prompt, 0
+    resuming_llm_suggest = case.status == CaseStatus.LLM_SUGGEST
+    if resuming_llm_suggest:
+        if not isinstance(case.structured_data, dict):
+            raise ValueError(f"Case {case.case_id} in LLM_SUGGEST is missing persisted structured_data.")
+        structured_data: dict[str, object] = case.structured_data
+        detected_types = get_detected_procedure_types(case)
+        if not detected_types:
+            raise ValueError(f"Case {case.case_id} in LLM_SUGGEST has no detected procedures persisted.")
+
+        existing_meta: dict[str, object] = (
+            dict(case.llm_execution_metadata) if isinstance(case.llm_execution_metadata, dict) else {}
+        )
+        raw_llm1_meta = existing_meta.get("llm1")
+        llm1_meta: dict[str, object] = dict(raw_llm1_meta) if isinstance(raw_llm1_meta, dict) else {}
+        raw_provider1 = existing_meta.get("provider")
+        provider1 = (
+            str(raw_provider1).strip() if isinstance(raw_provider1, str) and raw_provider1.strip() else "injected"
+        )
+        model1 = str(llm1_meta.get("model", "") or "")
+        tier1 = str(llm1_meta.get("service_tier", "") or "")
+
+        latest_detected_event = (
+            CaseEvent.objects.filter(case=case, event_type="CASE_PROCEDURES_DETECTED")
+            .order_by("-timestamp", "-id")
+            .first()
+        )
+        detected_payload: dict[str, object] = (
+            dict(latest_detected_event.payload)
+            if latest_detected_event is not None and isinstance(latest_detected_event.payload, dict)
+            else {}
+        )
+        raw_prec_meta = detected_payload.get("procedure_precedence")
+        precedence_metadata = raw_prec_meta if isinstance(raw_prec_meta, dict) else None
+        raw_prec_rules = detected_payload.get("procedure_precedence_rules")
+        precedence_rules = raw_prec_rules if isinstance(raw_prec_rules, list) else []
+
+        human_confirmation = False
+        confirmation_event = None
+        latest_confirm = latest_confirmation_event(case)
+        if (
+            latest_confirm is not None
+            and CaseEvent.objects.filter(
+                case=case,
+                event_type=REVIEW_APPLIED_EVENT,
+                payload__confirmation_event_id=latest_confirm.pk,
+            ).exists()
+        ):
+            human_confirmation = True
+            confirmation_event = latest_confirm
     else:
-        sp1, sp1_version = _resolve_prompt("exam_llm1_system")
-    if llm1_user_template is not None:
-        ut1, ut1_version = llm1_user_template, 0
-    else:
-        ut1, ut1_version = _resolve_prompt("exam_llm1_user")
+        # ── 1. LLM1 4.0 — uma chamada ────────────────────────────────────────
+        if llm1_system_prompt is not None:
+            sp1, sp1_version = llm1_system_prompt, 0
+        else:
+            sp1, sp1_version = _resolve_prompt("exam_llm1_system")
+        if llm1_user_template is not None:
+            ut1, ut1_version = llm1_user_template, 0
+        else:
+            ut1, ut1_version = _resolve_prompt("exam_llm1_user")
 
-    service1 = Llm1ServiceV4(client_llm1)
-    result1 = service1.run(
-        case_id=str(case.case_id),
-        agency_record_number=case.agency_record_number,
-        extracted_text=llm_text,
-        declared_procedure_types=declared,
-        system_prompt=sp1,
-        user_prompt_template=ut1,
-        prompt_system_version=sp1_version,
-        prompt_user_version=ut1_version,
-    )
+        def _invoke_llm1(stage_client: LlmClient) -> Llm1V4Result:
+            return Llm1ServiceV4(stage_client).run(
+                case_id=str(case.case_id),
+                agency_record_number=case.agency_record_number,
+                extracted_text=llm_text,
+                declared_procedure_types=declared,
+                system_prompt=sp1,
+                user_prompt_template=ut1,
+                prompt_system_version=sp1_version,
+                prompt_user_version=ut1_version,
+            )
 
-    # PI-06: scrub da saída do LLM1 — o modelo não é fonte de identidade.
-    # O nome persistido vem da extração local (PI-02), nunca da resposta.
-    scrubbed_structured = mask_identity_in_value(result1.structured_data, identity)
-    if isinstance(scrubbed_structured, dict):
-        result1.structured_data = scrubbed_structured
-        patient = result1.structured_data.get("patient")
-        if isinstance(patient, dict) and identity.name:
-            patient["name"] = identity.name
-    result1.summary_text = mask_patient_identity(result1.summary_text, identity)
+        if flex_mode:
+            assert flex_state is not None
+            result1, used_client_llm1 = _run_flex_stage(
+                case=case,
+                stage="llm1",
+                base_client=client_llm1,
+                state=flex_state,
+                call_fn=_invoke_llm1,
+            )
+        else:
+            result1 = _invoke_llm1(client_llm1)
+            used_client_llm1 = client_llm1
 
-    # S1/D7 (R1/R2): rejeitar U+0000 ANTES de qualquer write/projecao.
-    # Fronteira obrigatoria tambem com clientes injetados; sem sanitizacao.
-    assert_llm1_persistable(
-        structured_data=result1.structured_data,
-        summary_text=result1.summary_text,
-    )
+        # PI-06: scrub da saída do LLM1 — o modelo não é fonte de identidade.
+        # O nome persistido vem da extração local (PI-02), nunca da resposta.
+        scrubbed_structured = mask_identity_in_value(result1.structured_data, identity)
+        if isinstance(scrubbed_structured, dict):
+            result1.structured_data = scrubbed_structured
+            patient = result1.structured_data.get("patient")
+            if isinstance(patient, dict) and identity.name:
+                patient["name"] = identity.name
+        result1.summary_text = mask_patient_identity(result1.summary_text, identity)
 
-    case.structured_data = result1.structured_data
-    case.summary_text = result1.summary_text
-    provider1, model1, tier1 = _extract_client_metadata(client_llm1)
-    case.llm_execution_metadata = {
-        "provider": provider1,
-        "llm1": {"model": model1, "service_tier": tier1},
-    }
-
-    # ── 2. Detecção + reconciliação (D7) ───────────────────────────────
-    detection = detect_requested_procedures_v4(
-        llm1_structured_data=result1.structured_data,
-        cleaned_text=llm_text,
-    )
-    occurrences = detect_procedure_occurrences(
-        llm1_structured_data=result1.structured_data,
-        cleaned_text=llm_text,
-    )
-    strong = tuple(t for t in _DETECTABLE_PROCEDURE_TYPES if detection[t]["strong"])
-    any_evidence = tuple(t for t in _DETECTABLE_PROCEDURE_TYPES if detection[t]["any"])
-    # Slice 004 (R3): o item estruturado contraditado por ocorrência não-atual
-    # acompanha a reconciliação. ``.get`` protege entradas sem o campo (dicts
-    # derivados de v3 antes desta slice).
-    conflicting = tuple(t for t in _DETECTABLE_PROCEDURE_TYPES if detection[t].get("conflicting"))
-    reconciliation = reconcile_detected_procedures(
-        declared=declared,
-        strong=strong,
-        any_evidence=any_evidence,
-        occurrences=occurrences,
-        conflicting=conflicting,
-    )
-
-    # ── S2/D4: confirmação humana válida define o conjunto EFETIVO ──────
-    # Sem confirmação a reconciliação automática continua autoritativa
-    # (ADR-0011). Com confirmação válida o conjunto confirmado substitui o
-    # gate de procedimento — sem reemitir revisão pela mesma divergência.
-    # União bruta e artefato LLM1 permanecem intactos; o evento APPLIED
-    # registra automático × efetivo com proveniência explícita. Evento
-    # legado de correção nunca tem autoridade (D8).
-    effective_procedures, confirmation_event = consume_valid_confirmation(case)
-    human_confirmation = effective_procedures is not None
-    detected_types = effective_procedures or reconciliation.detected_procedure_types
-
-    # ── 3. Projeção de detecção atômica (R4) ───────────────────────────
-    # Slice 007/R3: a projeção só é escrita quando o conjunto detectado é
-    # projetável — vazio ou pertencente a ``ALLOWED_PROCEDURE_SETS``. A
-    # reconciliação pode devolver ``nir_review`` com conjunto fora da matriz
-    # (ex.: duas solicitações independentes ``Solicito EDA. Solicito CPRE.``);
-    # projetar esse conjunto levantaria ValueError e derrubaria o caso em
-    # PIPELINE_FAILED em vez do estado de revisão NIR desenhado (D2).
-    # Singletons válidos de mismatch (declarado EDA + detectado Ecoendoscopia)
-    # continuam projetados e chegam à revisão. O conjunto efetivo confirmado
-    # é sempre projetável (matriz validada no helper de domínio).
-    if not detected_types or frozenset(detected_types) in ALLOWED_PROCEDURE_SETS:
-        set_detected_procedures(
-            case=case,
-            detected_types=detected_types,
+        # S1/D7 (R1/R2): rejeitar U+0000 ANTES de qualquer write/projecao.
+        # Fronteira obrigatoria tambem com clientes injetados; sem sanitizacao.
+        assert_llm1_persistable(
+            structured_data=result1.structured_data,
+            summary_text=result1.summary_text,
         )
 
-    # Sinais prioritários por projeção compatível (R5/D7/D13): EDA quando
-    # presente, senão o próprio tipo detectado restringe os códigos permitidos.
-    # Em 4.0 a Ecoendoscopia e os códigos de sinal já cobertos por um pacote
-    # atômico (GTT/dilatação) não são persistidos (D13/D14).
-    signals_type = _resolve_pipeline_signals_type(detected_types)
-    signals_projection = project_v4_to_llm1_shape(
-        v4_data=result1.structured_data,
-        procedure_type=signals_type,
-    )
-    case.priority_signals = resolve_priority_signals(
-        structured_data=signals_projection,
-        source_text=llm_text,
-        exam_type=signals_type,
-        excluded_signal_codes=_excluded_signal_codes(atomic_identity_types=set(declared) | set(detected_types)),
-    )
+        if flex_mode:
+            _assert_not_cleaned(case.case_id)
 
-    # ── 4. Eventos de detecção (R8: versões de schema/prompt + conjuntos) ─
-    # D3/ADR-0008: quando a precedência especializada suprimiu EDA/Colonoscopia,
-    # o mesmo metadado enxuto (regra/selecionado/suprimidos, sem texto clínico)
-    # acompanha o evento de detecção, a sugestão final e o payload de revisão.
-    precedence_metadata = serialize_procedure_precedence(reconciliation)
-    # D3/Slice 003: a lista aditiva registra TODAS as reduções aplicadas (o dict
-    # acima preserva a mais significativa para os consumidores existentes).
-    precedence_rules = serialize_procedure_precedence_rules(reconciliation)
-    detection_payload: dict[str, object] = {
-        "schema_version": _SCHEMA_VERSION,
-        "declared_procedures": list(declared),
-        # D3/ADR-0011 (R5): o evento registra a UNIÃO BRUTA do ponto de decisão,
-        # não o conjunto reconciliado — na passada de resolução
-        # ``detected_procedure_types`` carrega o declarado e não pode ser a fonte
-        # do histórico append-only (a união crua vem de
-        # ``conflicting_evidence_types``).
-        "detected_procedures": list(reconciliation.conflicting_evidence_types),
-        "reason_code": reconciliation.reason_code,
-        "prompt_system_name": result1.prompt_system_name,
-        "prompt_system_version": result1.prompt_system_version,
-        "prompt_user_name": result1.prompt_user_name,
-        "prompt_user_version": result1.prompt_user_version,
-    }
-    if precedence_metadata is not None:
-        detection_payload["procedure_precedence"] = precedence_metadata
-    if precedence_rules:
-        detection_payload["procedure_precedence_rules"] = precedence_rules
-    case._record_event("CASE_PROCEDURES_DETECTED", payload=detection_payload)
-    case.save()
-    if reconciliation.upgraded:
-        case._record_event(
-            "PROCEDURE_SELECTION_AUTO_UPGRADED",
-            payload={
-                "schema_version": _SCHEMA_VERSION,
-                "declared_procedures": list(declared),
-                "detected_procedures": list(reconciliation.detected_procedure_types),
-                "reason_code": reconciliation.reason_code,
-            },
+        structured_data = result1.structured_data
+        case.structured_data = structured_data
+        case.summary_text = result1.summary_text
+        provider1, model1, tier1 = _extract_client_metadata(used_client_llm1)
+        meta1: dict[str, object] = (
+            dict(case.llm_execution_metadata) if isinstance(case.llm_execution_metadata, dict) else {}
         )
-        case.save()
+        meta1["provider"] = provider1
+        meta1["llm1"] = {"model": model1, "service_tier": tier1}
+        if flex_state is not None:
+            meta1 = flex_state.apply_to_metadata(meta1)
+        case.llm_execution_metadata = meta1
 
-    # ── 5. Gate de revisão NIR (sem LLM2) ──────────────────────────────
-    # S2/D4: com confirmação humana válida a divergência detector×NIR não
-    # reabre identificação — o conjunto efetivo segue à análise e a
-    # aplicação fica auditada (sistema) antes de continuar.
-    if human_confirmation:
-        assert confirmation_event is not None
-        case._record_event(
-            REVIEW_APPLIED_EVENT,
-            payload={
-                "confirmation_event_id": confirmation_event.pk,
-                "automatic_procedures": list(reconciliation.conflicting_evidence_types),
-                "effective_procedures": list(detected_types),
-            },
+        # ── 2. Detecção + reconciliação (D7) ───────────────────────────────
+        detection = detect_requested_procedures_v4(
+            llm1_structured_data=structured_data,
+            cleaned_text=llm_text,
         )
-        case.save()
-    if reconciliation.action == "nir_review" and not human_confirmation:
-        review_payload = build_v2_review_payload(
-            case_id=str(case.case_id),
-            agency_record_number=case.agency_record_number,
-            reason_code=reconciliation.reason_code,
-            reason_text=reconciliation.reason_text,
+        occurrences = detect_procedure_occurrences(
+            llm1_structured_data=structured_data,
+            cleaned_text=llm_text,
+        )
+        strong = tuple(t for t in _DETECTABLE_PROCEDURE_TYPES if detection[t]["strong"])
+        any_evidence = tuple(t for t in _DETECTABLE_PROCEDURE_TYPES if detection[t]["any"])
+        # Slice 004 (R3): o item estruturado contraditado por ocorrência não-atual
+        # acompanha a reconciliação. ``.get`` protege entradas sem o campo (dicts
+        # derivados de v3 antes desta slice).
+        conflicting = tuple(t for t in _DETECTABLE_PROCEDURE_TYPES if detection[t].get("conflicting"))
+        reconciliation = reconcile_detected_procedures(
             declared=declared,
-            detected=reconciliation.detected_procedure_types,
-            evidence_spans=_collect_v4_evidence_spans(result1.structured_data),
-            body_clues=project_body_clues(occurrences),
+            strong=strong,
+            any_evidence=any_evidence,
+            occurrences=occurrences,
+            conflicting=conflicting,
         )
-        if precedence_metadata is not None:
-            review_payload = {**review_payload, "procedure_precedence": precedence_metadata}
-        if precedence_rules:
-            review_payload = {**review_payload, "procedure_precedence_rules": precedence_rules}
-        case.suggested_action = review_payload
-        case.save()
-        case._record_event(
-            "EDA_SCOPE_GATED_MANUAL_REVIEW",
-            payload=review_payload,
-        )
-        case.save()
-        reason_code = str(review_payload.get("reason_code", ""))
-        case.scope_gate_bypass(reason_code=reason_code)
-        case.save()
-        case._record_event("FINAL_REPLY_POSTED")
-        case.save()
-        return
 
-    # ── 6. LLM1 concluído (LLM_STRUCT → LLM_SUGGEST) ──────────────────
-    case.llm1_complete(
-        success=True,
-        user=None,
-        payload=_build_v4_llm1_ok_payload(
-            case,
-            result1,
-            identity_status=identity.status,
-            masked_counts=masked_counts,
-            provider=provider1,
-            model=model1,
-        ),
-    )
-    case.save()
+        # ── S2/D4: confirmação humana válida define o conjunto EFETIVO ──────
+        # Sem confirmação a reconciliação automática continua autoritativa
+        # (ADR-0011). Com confirmação válida o conjunto confirmado substitui o
+        # gate de procedimento — sem reemitir revisão pela mesma divergência.
+        # União bruta e artefato LLM1 permanecem intactos; o evento APPLIED
+        # registra automático × efetivo com proveniência explícita. Evento
+        # legado de correção nunca tem autoridade (D8).
+        effective_procedures, confirmation_event = consume_valid_confirmation(case)
+        human_confirmation = effective_procedures is not None
+        detected_types = effective_procedures or reconciliation.detected_procedure_types
+
+        # ── 3. Projeção de detecção atômica (R4) ───────────────────────────
+        # Slice 007/R3: a projeção só é escrita quando o conjunto detectado é
+        # projetável — vazio ou pertencente a ``ALLOWED_PROCEDURE_SETS``. A
+        # reconciliação pode devolver ``nir_review`` com conjunto fora da matriz
+        # (ex.: duas solicitações independentes ``Solicito EDA. Solicito CPRE.``);
+        # projetar esse conjunto levantaria ValueError e derrubaria o caso em
+        # PIPELINE_FAILED em vez do estado de revisão NIR desenhado (D2).
+        # Singletons válidos de mismatch (declarado EDA + detectado Ecoendoscopia)
+        # continuam projetados e chegam à revisão. O conjunto efetivo confirmado
+        # é sempre projetável (matriz validada no helper de domínio).
+        if flex_mode:
+            _assert_not_cleaned(case.case_id)
+        if not detected_types or frozenset(detected_types) in ALLOWED_PROCEDURE_SETS:
+            set_detected_procedures(
+                case=case,
+                detected_types=detected_types,
+            )
+
+        # Sinais prioritários por projeção compatível (R5/D7/D13): EDA quando
+        # presente, senão o próprio tipo detectado restringe os códigos permitidos.
+        # Em 4.0 a Ecoendoscopia e os códigos de sinal já cobertos por um pacote
+        # atômico (GTT/dilatação) não são persistidos (D13/D14).
+        signals_type = _resolve_pipeline_signals_type(detected_types)
+        signals_projection = project_v4_to_llm1_shape(
+            v4_data=structured_data,
+            procedure_type=signals_type,
+        )
+        case.priority_signals = resolve_priority_signals(
+            structured_data=signals_projection,
+            source_text=llm_text,
+            exam_type=signals_type,
+            excluded_signal_codes=_excluded_signal_codes(atomic_identity_types=set(declared) | set(detected_types)),
+        )
+
+        # ── 4. Eventos de detecção (R8: versões de schema/prompt + conjuntos) ─
+        # D3/ADR-0008: quando a precedência especializada suprimiu EDA/Colonoscopia,
+        # o mesmo metadado enxuto (regra/selecionado/suprimidos, sem texto clínico)
+        # acompanha o evento de detecção, a sugestão final e o payload de revisão.
+        precedence_metadata = serialize_procedure_precedence(reconciliation)
+        # D3/Slice 003: a lista aditiva registra TODAS as reduções aplicadas (o dict
+        # acima preserva a mais significativa para os consumidores existentes).
+        precedence_rules = serialize_procedure_precedence_rules(reconciliation)
+        detection_payload: dict[str, object] = {
+            "schema_version": _SCHEMA_VERSION,
+            "declared_procedures": list(declared),
+            # D3/ADR-0011 (R5): o evento registra a UNIÃO BRUTA do ponto de decisão,
+            # não o conjunto reconciliado — na passada de resolução
+            # ``detected_procedure_types`` carrega o declarado e não pode ser a fonte
+            # do histórico append-only (a união crua vem de
+            # ``conflicting_evidence_types``).
+            "detected_procedures": list(reconciliation.conflicting_evidence_types),
+            "reason_code": reconciliation.reason_code,
+            "prompt_system_name": result1.prompt_system_name,
+            "prompt_system_version": result1.prompt_system_version,
+            "prompt_user_name": result1.prompt_user_name,
+            "prompt_user_version": result1.prompt_user_version,
+        }
+        if precedence_metadata is not None:
+            detection_payload["procedure_precedence"] = precedence_metadata
+        if precedence_rules:
+            detection_payload["procedure_precedence_rules"] = precedence_rules
+        if flex_mode:
+            _assert_not_cleaned(case.case_id)
+        case._record_event("CASE_PROCEDURES_DETECTED", payload=detection_payload)
+        case.save()
+        if reconciliation.upgraded:
+            case._record_event(
+                "PROCEDURE_SELECTION_AUTO_UPGRADED",
+                payload={
+                    "schema_version": _SCHEMA_VERSION,
+                    "declared_procedures": list(declared),
+                    "detected_procedures": list(reconciliation.detected_procedure_types),
+                    "reason_code": reconciliation.reason_code,
+                },
+            )
+            case.save()
+
+        # ── 5. Gate de revisão NIR (sem LLM2) ──────────────────────────────
+        # S2/D4: com confirmação humana válida a divergência detector×NIR não
+        # reabre identificação — o conjunto efetivo segue à análise e a
+        # aplicação fica auditada (sistema) antes de continuar.
+        if human_confirmation:
+            assert confirmation_event is not None
+            case._record_event(
+                REVIEW_APPLIED_EVENT,
+                payload={
+                    "confirmation_event_id": confirmation_event.pk,
+                    "automatic_procedures": list(reconciliation.conflicting_evidence_types),
+                    "effective_procedures": list(detected_types),
+                },
+            )
+            case.save()
+        if reconciliation.action == "nir_review" and not human_confirmation:
+            review_payload = build_v2_review_payload(
+                case_id=str(case.case_id),
+                agency_record_number=case.agency_record_number,
+                reason_code=reconciliation.reason_code,
+                reason_text=reconciliation.reason_text,
+                declared=declared,
+                detected=reconciliation.detected_procedure_types,
+                evidence_spans=_collect_v4_evidence_spans(structured_data),
+                body_clues=project_body_clues(occurrences),
+            )
+            if precedence_metadata is not None:
+                review_payload = {**review_payload, "procedure_precedence": precedence_metadata}
+            if precedence_rules:
+                review_payload = {**review_payload, "procedure_precedence_rules": precedence_rules}
+            case.suggested_action = review_payload
+            case.save()
+            case._record_event(
+                "EDA_SCOPE_GATED_MANUAL_REVIEW",
+                payload=review_payload,
+            )
+            case.save()
+            reason_code = str(review_payload.get("reason_code", ""))
+            case.scope_gate_bypass(reason_code=reason_code)
+            if flex_state is not None:
+                flex_state.completed = True
+                meta_gate = dict(case.llm_execution_metadata) if isinstance(case.llm_execution_metadata, dict) else {}
+                case.llm_execution_metadata = flex_state.apply_to_metadata(meta_gate)
+            case.save()
+            case._record_event("FINAL_REPLY_POSTED")
+            case.save()
+            return
+
+        # ── 6. LLM1 concluído (LLM_STRUCT → LLM_SUGGEST) ──────────────────
+        if flex_mode:
+            _assert_not_cleaned(case.case_id)
+        case.llm1_complete(
+            success=True,
+            user=None,
+            payload=_build_v4_llm1_ok_payload(
+                case,
+                result1,
+                identity_status=identity.status,
+                masked_counts=masked_counts,
+                provider=provider1,
+                model=model1,
+            ),
+        )
+        case.save()
+
+        if flex_mode and lock_token is not None:
+            _assert_not_cleaned(case.case_id)
+            if not renew_worker_case_lock(case_id=case.case_id, token=lock_token):
+                logger.warning("Lost worker_llm lock between LLM1 and LLM2 for case %s", case.case_id)
+                raise _FlexHaltError()
 
     # ── 7. Policy determinística por componente (R5/D8) ────────────────
     # A imagem abdominal é verificada deterministicamente ANTES da policy: a
     # hard rule consome SOMENTE evidência ancorada no relatório principal (D6).
-    common_preop = result1.structured_data.get("common_preop")
+    latest_llm1_ok = (
+        CaseEvent.objects.filter(case=case, event_type="LLM1_OK").order_by("-timestamp", "-id").first()
+        if resuming_llm_suggest
+        else None
+    )
+    common_preop = structured_data.get("common_preop")
     raw_imaging = common_preop.get("abdominal_imaging") if isinstance(common_preop, dict) else None
     verified_imaging = verify_abdominal_imaging_evidence(
         entries=raw_imaging,
@@ -712,7 +1088,7 @@ def _run_v4_pipeline(
     policy_results: dict[str, dict[str, object]] = {}
     for procedure_type in detected_types:
         projection = project_v4_to_llm1_shape(
-            v4_data=result1.structured_data,
+            v4_data=structured_data,
             procedure_type=procedure_type,
         )
         decision = evaluate_procedure_policy(
@@ -721,11 +1097,20 @@ def _run_v4_pipeline(
             verified_imaging=verified_imaging.outcomes,
         )
         policy_results[procedure_type] = decision
-        case._record_event(
-            "EDA_PREOP_POLICY_DECISION",
-            payload={**decision, "procedure_type": procedure_type, "schema_version": _SCHEMA_VERSION},
-        )
-        case.save()
+        if (
+            latest_llm1_ok is None
+            or not CaseEvent.objects.filter(
+                case=case,
+                event_type="EDA_PREOP_POLICY_DECISION",
+                timestamp__gte=latest_llm1_ok.timestamp,
+                payload__procedure_type=procedure_type,
+            ).exists()
+        ):
+            case._record_event(
+                "EDA_PREOP_POLICY_DECISION",
+                payload={**decision, "procedure_type": procedure_type, "schema_version": _SCHEMA_VERSION},
+            )
+            case.save()
 
     # ── 8. Prior case por componente (D10) ─────────────────────────────
     prior_contexts: dict[str, dict[str, object]] = {}
@@ -739,7 +1124,15 @@ def _run_v4_pipeline(
         # paciente; decided_by (autoria profissional) é preservado.
         scrubbed_prior = mask_identity_in_value(_serialize_prior_context(context), identity)
         prior_contexts[procedure_type] = scrubbed_prior if isinstance(scrubbed_prior, dict) else {}
-        if context.prior_case is not None:
+        if context.prior_case is not None and (
+            latest_llm1_ok is None
+            or not CaseEvent.objects.filter(
+                case=case,
+                event_type="PRIOR_CASE_LOOKUP",
+                timestamp__gte=latest_llm1_ok.timestamp,
+                payload__procedure_type=procedure_type,
+            ).exists()
+        ):
             case._record_event(
                 "PRIOR_CASE_LOOKUP",
                 payload={
@@ -766,9 +1159,8 @@ def _run_v4_pipeline(
     else:
         ut2, ut2_version = _resolve_prompt("exam_llm2_user")
 
-    service2 = Llm2ServiceV4(client_llm2)
     llm2_structured_data_view = _build_llm2_structured_data_view(
-        llm1_structured_data=result1.structured_data,
+        llm1_structured_data=structured_data,
         detected_procedure_types=detected_types,
     )
     # PI-06: a view do LLM2 nunca carrega a identidade injetada localmente
@@ -792,16 +1184,31 @@ def _run_v4_pipeline(
             " analise com dados comuns/unknown, sem adicionar procedimentos"
             " nem inventar evidence_spans."
         )
-    result2 = service2.run(
-        case_id=str(case.case_id),
-        agency_record_number=case.agency_record_number,
-        llm1_structured_data=llm2_structured_data_view,
-        detected_procedure_types=detected_types,
-        policy_results=policy_results,
-        prior_contexts=prior_contexts,
-        system_prompt=sp2,
-        user_prompt_template=ut2,
-    )
+
+    def _invoke_llm2(stage_client: LlmClient) -> Llm2V4Result:
+        return Llm2ServiceV4(stage_client).run(
+            case_id=str(case.case_id),
+            agency_record_number=case.agency_record_number,
+            llm1_structured_data=llm2_structured_data_view,
+            detected_procedure_types=detected_types,
+            policy_results=policy_results,
+            prior_contexts=prior_contexts,
+            system_prompt=sp2,
+            user_prompt_template=ut2,
+        )
+
+    if flex_mode:
+        assert flex_state is not None
+        result2, used_client_llm2 = _run_flex_stage(
+            case=case,
+            stage="llm2",
+            base_client=client_llm2,
+            state=flex_state,
+            call_fn=_invoke_llm2,
+        )
+    else:
+        result2 = _invoke_llm2(client_llm2)
+        used_client_llm2 = client_llm2
 
     # S1/D7 (R1/R2): rejeitar U+0000 antes de recomendacao/WAIT_DOCTOR.
     assert_llm2_persistable(procedure_recommendations=result2.procedure_recommendations)
@@ -811,7 +1218,7 @@ def _run_v4_pipeline(
     # montagem do payload médico; local ausente/inventado/ambíguo projeta
     # ``unknown`` com motivo técnico e nunca muda policy ou disposição.
     dilation_site_projection = _project_detected_dilation_site(
-        structured_data=result1.structured_data,
+        structured_data=structured_data,
         detected_procedure_types=detected_types,
         main_report_text=llm_text,
     )
@@ -819,7 +1226,7 @@ def _run_v4_pipeline(
     for item in result2.procedure_recommendations:
         procedure_type = str(item["procedure_type"])
         projection = project_v4_to_llm1_shape(
-            v4_data=result1.structured_data,
+            v4_data=structured_data,
             procedure_type=procedure_type,
         )
         profile = require_exam_profile(procedure_type)
@@ -872,10 +1279,12 @@ def _run_v4_pipeline(
     # D7/R1: a revisão infecciosa é consultiva e exclusiva de EDA + GTT; ela
     # acompanha o artefato 4.0 de apresentação, nunca a policy/priority signals.
     infection_review = project_infection_review(
-        structured_data=result1.structured_data,
+        structured_data=structured_data,
         detected_procedure_types=detected_types,
         main_report_text=llm_text,
     )
+    if flex_mode:
+        _assert_not_cleaned(case.case_id)
     case.suggested_action = {
         "schema_version": _SCHEMA_VERSION,
         "procedure_recommendations": recommendations,
@@ -893,13 +1302,18 @@ def _run_v4_pipeline(
         case.suggested_action["procedure_precedence"] = precedence_metadata
     if precedence_rules:
         case.suggested_action["procedure_precedence_rules"] = precedence_rules
-    provider2, model2, tier2 = _extract_client_metadata(client_llm2)
+    provider2, model2, tier2 = _extract_client_metadata(used_client_llm2)
     top_provider = provider1 if provider1 != "injected" else provider2
-    case.llm_execution_metadata = {
-        "provider": top_provider,
-        "llm1": {"model": model1, "service_tier": tier1},
-        "llm2": {"model": model2, "service_tier": tier2},
-    }
+    meta2: dict[str, object] = (
+        dict(case.llm_execution_metadata) if isinstance(case.llm_execution_metadata, dict) else {}
+    )
+    meta2["provider"] = top_provider
+    meta2["llm1"] = {"model": model1, "service_tier": tier1}
+    meta2["llm2"] = {"model": model2, "service_tier": tier2}
+    if flex_state is not None:
+        flex_state.completed = True
+        meta2 = flex_state.apply_to_metadata(meta2)
+    case.llm_execution_metadata = meta2
     case.save()
 
     # ── 11. Transições finais (LLM_SUGGEST → R2_POST_WIDGET → WAIT_DOCTOR) ─
@@ -1157,7 +1571,7 @@ def _identity_review_notice(error: Exception) -> dict[str, object] | None:
     )
 
 
-def _record_pipeline_failure(*, case_id: uuid.UUID, error: Exception) -> None:
+def _record_pipeline_failure(*, case_id: uuid.UUID, error: Exception, skip_if_cleaned: bool = False) -> None:
     """Registra PIPELINE_FAILED com instancia limpa ou propaga (S1/D7).
 
     Fronteira serializada curta (P1-A): recarrega o Case com row lock dentro
@@ -1190,6 +1604,8 @@ def _record_pipeline_failure(*, case_id: uuid.UUID, error: Exception) -> None:
     with transaction.atomic():
         fresh = Case.objects.select_for_update().get(case_id=case_id)
         persisted_status = fresh.status
+        if skip_if_cleaned and persisted_status == CaseStatus.CLEANED:
+            return
         payload: dict[str, object] = {
             "error": safe_message,
             "error_code": error_code,

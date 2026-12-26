@@ -14,7 +14,7 @@
 - [x] S2 — Módulo puro `flex_retry.py` e `GoogleGenAIClient.with_overrides` com timeout por tier
   Contract: slices/slice-002-flex-retry-math-and-client-overrides.md
 
-- [ ] S3 — Orquestrador Flex resiliente, checkpoint `LLM_SUGGEST`, `Schedule.ONCE` e eventos na trilha
+- [x] S3 — Orquestrador Flex resiliente, checkpoint `LLM_SUGGEST`, `Schedule.ONCE` e eventos na trilha
   Contract: slices/slice-003-orchestrator-flex-resilience-and-checkpoint.md
 
 - [ ] S4 — Recuperação de casos presos (`recover_stale_llm_cases` + management command)
