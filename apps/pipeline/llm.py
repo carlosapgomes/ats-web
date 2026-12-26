@@ -4,9 +4,139 @@ from __future__ import annotations
 
 import copy
 from importlib import import_module
-from typing import Any, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, Protocol, cast, runtime_checkable
 
+import httpx
+import httpx2
 from django.conf import settings
+from google.genai import errors as genai_errors
+from google.genai import types as genai_types
+
+if TYPE_CHECKING:
+    from openai import OpenAI
+
+_SUPPORTED_PROVIDERS = ("openai", "gemini")
+_DEFAULT_OPENAI_MODEL = "gpt-4o"
+_DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+_GEMINI_UNSUPPORTED_SCHEMA_KEYS = frozenset({"pattern", "minLength", "maxLength", "minItems", "maxItems"})
+
+
+class LlmError(RuntimeError):
+    """Typed, PHI-free error raised by LLM provider clients."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        kind: str = "other",
+        transient: bool = False,
+        status_code: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.kind = kind
+        self.transient = transient
+        self.status_code = status_code
+        self.error_code = f"llm_{kind}"
+
+
+def _classify_http_status(status_code: int | None) -> tuple[str, bool]:
+    if status_code in (401, 403):
+        return ("auth", False)
+    if status_code == 429:
+        return ("rate_limit", True)
+    if status_code is not None and 500 <= status_code <= 599:
+        return ("other", True)
+    return ("other", False)
+
+
+def _build_provider_error(
+    *,
+    provider_label: str,
+    kind: str,
+    transient: bool,
+    status_code: int | None = None,
+) -> LlmError:
+    if status_code is not None:
+        message = f"{provider_label} request failed (kind={kind}, status={status_code})"
+    else:
+        message = f"{provider_label} request failed (kind={kind})"
+    return LlmError(
+        message,
+        kind=kind,
+        transient=transient,
+        status_code=status_code,
+    )
+
+
+def map_google_genai_error(exc: Exception) -> LlmError:
+    """Convert google-genai / httpx / httpx2 exceptions into a PHI-free LlmError."""
+    if isinstance(exc, LlmError):
+        return exc
+    if isinstance(exc, genai_errors.APIError):
+        status_code = exc.code if isinstance(exc.code, int) else None
+        kind, transient = _classify_http_status(status_code)
+        return _build_provider_error(
+            provider_label="Gemini",
+            kind=kind,
+            transient=transient,
+            status_code=status_code,
+        )
+    if isinstance(exc, (TimeoutError, httpx.TimeoutException, httpx2.TimeoutException)):
+        return _build_provider_error(provider_label="Gemini", kind="timeout", transient=True)
+    if isinstance(exc, (httpx.TransportError, httpx2.TransportError)):
+        return _build_provider_error(provider_label="Gemini", kind="network", transient=True)
+    return _build_provider_error(provider_label="Gemini", kind="other", transient=False)
+
+
+def _map_openai_error(exc: Exception) -> LlmError:
+    """Convert OpenAI SDK / transport exceptions into a PHI-free LlmError."""
+    if isinstance(exc, LlmError):
+        return exc
+
+    import openai
+
+    if isinstance(exc, (openai.APITimeoutError, TimeoutError, httpx.TimeoutException, httpx2.TimeoutException)):
+        return _build_provider_error(provider_label="OpenAI", kind="timeout", transient=True)
+    if isinstance(exc, (openai.APIConnectionError, httpx.TransportError, httpx2.TransportError)):
+        return _build_provider_error(provider_label="OpenAI", kind="network", transient=True)
+    if isinstance(exc, openai.APIStatusError):
+        status_code = exc.status_code if isinstance(exc.status_code, int) else None
+        kind, transient = _classify_http_status(status_code)
+        return _build_provider_error(
+            provider_label="OpenAI",
+            kind=kind,
+            transient=transient,
+            status_code=status_code,
+        )
+    return _build_provider_error(provider_label="OpenAI", kind="other", transient=False)
+
+
+def resolve_llm_provider() -> str:
+    """Return active LLM provider normalized to lowercase ('openai' or 'gemini')."""
+    raw = getattr(settings, "LLM_PROVIDER", None)
+    if raw is None or not str(raw).strip():
+        return "openai"
+    provider = str(raw).strip().lower()
+    if provider not in _SUPPORTED_PROVIDERS:
+        raise ValueError(f"Unsupported LLM_PROVIDER: {provider!r}")
+    return provider
+
+
+def resolve_stage_model(stage: Literal["llm1", "llm2"], *, provider: str | None = None) -> str:
+    """Resolve model name for a pipeline stage with stage-override precedence."""
+    if stage not in ("llm1", "llm2"):
+        raise ValueError(f"Unsupported pipeline stage: {stage!r}")
+    stage_setting = "LLM1_MODEL" if stage == "llm1" else "LLM2_MODEL"
+    override = str(getattr(settings, stage_setting, "") or "").strip()
+    if override:
+        return override
+
+    active_provider = provider if provider is not None else resolve_llm_provider()
+    if active_provider == "gemini":
+        return str(getattr(settings, "GEMINI_MODEL", _DEFAULT_GEMINI_MODEL) or _DEFAULT_GEMINI_MODEL).strip()
+    if active_provider == "openai":
+        return str(getattr(settings, "OPENAI_MODEL", _DEFAULT_OPENAI_MODEL) or _DEFAULT_OPENAI_MODEL).strip()
+    raise ValueError(f"Unsupported LLM_PROVIDER: {active_provider!r}")
 
 
 @runtime_checkable
@@ -52,10 +182,121 @@ def get_llm_client() -> LlmClient:
     return cast(LlmClient, factory())
 
 
+class OpenAiLlmClient:
+    """OpenAI chat completions client implementing LlmClient."""
+
+    provider: str = "openai"
+
+    def __init__(
+        self,
+        openai_client: OpenAI,
+        model_name: str,
+        schema_name: str | None,
+        schema: dict[str, object] | None,
+        *,
+        service_tier: str = "",
+    ) -> None:
+        self._client = openai_client
+        self._model = model_name
+        self.model = model_name
+        self.service_tier = service_tier
+        self._schema_name = schema_name
+        self._schema = schema
+
+    def complete(self, *, system_prompt: str, user_prompt: str) -> str:
+        if self._schema_name is None or self._schema is None:
+            response_format: Any = {"type": "json_object"}
+        else:
+            response_format = {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": self._schema_name,
+                    "schema": self._schema,
+                    "strict": True,
+                },
+            }
+        try:
+            response = self._client.chat.completions.create(
+                model=self._model,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                response_format=response_format,
+            )
+        except Exception as exc:
+            raise _map_openai_error(exc) from exc
+
+        content: str | None = response.choices[0].message.content if response.choices else None
+        if content is None or not content.strip():
+            raise LlmError(
+                "OpenAI returned empty content",
+                kind="invalid_response",
+                transient=False,
+            )
+        return content
+
+
+class GoogleGenAIClient:
+    """Google GenAI (Gemini) standard client implementing LlmClient."""
+
+    provider: str = "gemini"
+
+    def __init__(
+        self,
+        genai_client: Any,
+        model_name: str,
+        *,
+        schema: dict[str, object] | None = None,
+        service_tier: str = "",
+        thinking_level: str = "",
+    ) -> None:
+        self._client = genai_client
+        self._model = model_name
+        self.model = model_name
+        self.service_tier = service_tier
+        self._thinking_level = thinking_level
+        self._schema = schema
+
+    def complete(self, *, system_prompt: str, user_prompt: str) -> str:
+        config_kwargs: dict[str, Any] = {
+            "system_instruction": system_prompt,
+            "response_mime_type": "application/json",
+        }
+        if self._schema is not None:
+            config_kwargs["response_json_schema"] = self._schema
+        if self.service_tier:
+            config_kwargs["service_tier"] = self.service_tier
+        if self._thinking_level:
+            config_kwargs["thinking_config"] = genai_types.ThinkingConfig(
+                thinking_level=genai_types.ThinkingLevel(self._thinking_level.upper())
+            )
+        config = genai_types.GenerateContentConfig(**config_kwargs)
+
+        try:
+            response = self._client.models.generate_content(
+                model=self._model,
+                contents=user_prompt,
+                config=config,
+            )
+        except Exception as exc:
+            raise map_google_genai_error(exc) from exc
+
+        text: str | None = response.text
+        if text is None or not text.strip():
+            raise LlmError(
+                "Gemini returned empty content (kind=invalid_response)",
+                kind="invalid_response",
+                transient=False,
+            )
+        return text
+
+
 def create_openai_client(
     *,
     response_schema_name: str | None = None,
     response_schema: dict[str, object] | None = None,
+    model: str | None = None,
 ) -> LlmClient:
     """Create OpenAI chat completions client from Django settings.
 
@@ -65,6 +306,7 @@ def create_openai_client(
             response_schema.
         response_schema: JSON Schema dict for strict json_schema mode.
             When not provided, falls back to json_object mode.
+        model: Optional explicit model override.
 
     Returns:
         An LlmClient that uses json_schema strict mode when both
@@ -78,55 +320,89 @@ def create_openai_client(
     from openai import OpenAI
 
     api_key = settings.OPENAI_API_KEY
-    model = settings.OPENAI_MODEL
+    resolved_model = model
+    if resolved_model is None:
+        if response_schema_name == "llm1_response":
+            resolved_model = resolve_stage_model("llm1", provider="openai")
+        elif response_schema_name == "llm2_response":
+            resolved_model = resolve_stage_model("llm2", provider="openai")
+        else:
+            resolved_model = str(getattr(settings, "OPENAI_MODEL", _DEFAULT_OPENAI_MODEL) or _DEFAULT_OPENAI_MODEL)
     base_url = getattr(settings, "OPENAI_BASE_URL", "https://api.openai.com/v1")
 
     client = OpenAI(api_key=api_key, base_url=base_url)
 
-    # Pre-normalize outside the inner class to keep complete() fast
+    # Pre-normalize outside the client instance to keep complete() fast
     normalized_schema: dict[str, object] | None = None
     if response_schema_name is not None and response_schema is not None:
         normalized_schema = _normalize_openai_strict_schema(response_schema)
 
-    class OpenAiLlmClient:
-        def __init__(
-            self,
-            openai_client: OpenAI,
-            model_name: str,
-            schema_name: str | None,
-            schema: dict[str, object] | None,
-        ) -> None:
-            self._client = openai_client
-            self._model = model_name
-            self._schema_name = schema_name
-            self._schema = schema
+    return OpenAiLlmClient(client, resolved_model, response_schema_name, normalized_schema)
 
-        def complete(self, *, system_prompt: str, user_prompt: str) -> str:
-            if self._schema_name is None or self._schema is None:
-                response_format: Any = {"type": "json_object"}
-            else:
-                response_format = {
-                    "type": "json_schema",
-                    "json_schema": {
-                        "name": self._schema_name,
-                        "schema": self._schema,
-                        "strict": True,
-                    },
-                }
-            response = self._client.chat.completions.create(
-                model=self._model,
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-                response_format=response_format,
-            )
-            content: str | None = response.choices[0].message.content
-            if content is None:
-                raise RuntimeError("OpenAI returned empty content")
-            return content
 
-    return OpenAiLlmClient(client, model, response_schema_name, normalized_schema)
+def create_gemini_client(
+    *,
+    model: str,
+    response_json_schema: dict[str, object] | None = None,
+) -> GoogleGenAIClient:
+    """Create a standard GoogleGenAIClient from Django settings."""
+    from google import genai
+
+    api_key = str(getattr(settings, "GEMINI_API_KEY", "") or getattr(settings, "GOOGLE_API_KEY", "") or "").strip()
+    timeout_raw = getattr(settings, "GEMINI_STANDARD_TIMEOUT_SECONDS", 120)
+    if isinstance(timeout_raw, bool) or not isinstance(timeout_raw, int) or timeout_raw <= 0:
+        raise ValueError("GEMINI_STANDARD_TIMEOUT_SECONDS must be a positive integer")
+    service_tier = str(getattr(settings, "GEMINI_SERVICE_TIER", "") or "").strip()
+    thinking_level = str(getattr(settings, "GEMINI_THINKING_LEVEL", "") or "").strip()
+
+    normalized_schema = (
+        _normalize_gemini_json_schema(response_json_schema) if response_json_schema is not None else None
+    )
+    client = genai.Client(
+        api_key=api_key,
+        http_options={"timeout": timeout_raw * 1000},
+    )
+    return GoogleGenAIClient(
+        client,
+        model,
+        schema=normalized_schema,
+        service_tier=service_tier,
+        thinking_level=thinking_level,
+    )
+
+
+def create_llm1_v4_client() -> LlmClient:
+    """Create the v4 LLM1 client for the active LLM_PROVIDER."""
+    provider = resolve_llm_provider()
+    if provider == "gemini":
+        from apps.pipeline.schemas.llm1_v4 import Llm1ResponseV4
+
+        return create_gemini_client(
+            model=resolve_stage_model("llm1", provider="gemini"),
+            response_json_schema=Llm1ResponseV4.model_json_schema(),
+        )
+    if provider == "openai":
+        from apps.pipeline.llm1_service_v4 import create_openai_llm1_v4_client
+
+        return create_openai_llm1_v4_client()
+    raise ValueError(f"Unsupported LLM_PROVIDER: {provider!r}")
+
+
+def create_llm2_v4_client() -> LlmClient:
+    """Create the v4 LLM2 client for the active LLM_PROVIDER."""
+    provider = resolve_llm_provider()
+    if provider == "gemini":
+        from apps.pipeline.schemas.llm2_v4 import Llm2ResponseV4
+
+        return create_gemini_client(
+            model=resolve_stage_model("llm2", provider="gemini"),
+            response_json_schema=Llm2ResponseV4.model_json_schema(),
+        )
+    if provider == "openai":
+        from apps.pipeline.llm2_service_v4 import create_openai_llm2_v4_client
+
+        return create_openai_llm2_v4_client()
+    raise ValueError(f"Unsupported LLM_PROVIDER: {provider!r}")
 
 
 def create_openai_llm1_client() -> LlmClient:
@@ -149,7 +425,7 @@ def create_openai_llm2_client() -> LlmClient:
     )
 
 
-# ── Schema normalization for OpenAI strict mode ─────────────────────────
+# ── Schema normalization for OpenAI strict mode & Gemini ────────────────
 
 
 def _normalize_openai_strict_schema(schema: dict[str, object]) -> dict[str, object]:
@@ -171,6 +447,35 @@ def _normalize_openai_strict_schema(schema: dict[str, object]) -> dict[str, obje
     normalized = copy.deepcopy(schema)
     _normalize_schema_node(normalized)
     return normalized
+
+
+def _normalize_gemini_json_schema(schema: dict[str, object]) -> dict[str, object]:
+    """Normalize JSON Schema for Gemini structured output without altering local Pydantic validation."""
+    normalized = _normalize_openai_strict_schema(schema)
+    _strip_schema_keys(normalized, _GEMINI_UNSUPPORTED_SCHEMA_KEYS)
+    return normalized
+
+
+def _strip_schema_keys(
+    node: object,
+    keys_to_remove: frozenset[str],
+    *,
+    is_mapping_container: bool = False,
+) -> None:
+    if isinstance(node, dict):
+        if not is_mapping_container:
+            for key in keys_to_remove:
+                node.pop(key, None)
+        for key, value in node.items():
+            _strip_schema_keys(
+                value,
+                keys_to_remove,
+                is_mapping_container=(not is_mapping_container and key in ("properties", "$defs", "definitions")),
+            )
+        return
+    if isinstance(node, list):
+        for item in node:
+            _strip_schema_keys(item, keys_to_remove)
 
 
 def _normalize_schema_node(node: object) -> None:

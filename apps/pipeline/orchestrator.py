@@ -245,11 +245,10 @@ def run_pipeline(
     # Use separate stage-specific clients in production mode.
     # When a single client is injected (tests), use it for both.
     if llm_client is None:
-        from apps.pipeline.llm1_service_v4 import create_openai_llm1_v4_client
-        from apps.pipeline.llm2_service_v4 import create_openai_llm2_v4_client
+        from apps.pipeline.llm import create_llm1_v4_client, create_llm2_v4_client
 
-        client_llm1: LlmClient = create_openai_llm1_v4_client()
-        client_llm2: LlmClient = create_openai_llm2_v4_client()
+        client_llm1: LlmClient = create_llm1_v4_client()
+        client_llm2: LlmClient = create_llm2_v4_client()
     else:
         client_llm1 = llm_client
         client_llm2 = llm_client

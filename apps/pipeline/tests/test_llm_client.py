@@ -150,11 +150,83 @@ class TestCreateOpenAiClient:
             mock_completion.choices = [mock_choice]
             mock_client.chat.completions.create.return_value = mock_completion
 
-            from apps.pipeline.llm import create_openai_client
+            from apps.pipeline.llm import LlmError, create_openai_client
 
             client = create_openai_client()
-            with pytest.raises(RuntimeError, match="OpenAI returned empty content"):
+            with pytest.raises(RuntimeError, match="OpenAI returned empty content") as exc_info:
                 client.complete(system_prompt="sys", user_prompt="usr")
+            assert isinstance(exc_info.value, LlmError)
+            assert exc_info.value.kind == "invalid_response"
+            assert exc_info.value.transient is False
+            assert exc_info.value.error_code == "llm_invalid_response"
+
+    def test_exposes_provider_model_and_service_tier_metadata(self, settings: Any) -> None:
+        with patch("openai.OpenAI"):
+            from apps.pipeline.llm import OpenAiLlmClient, create_openai_client
+
+            client = create_openai_client()
+            assert isinstance(client, OpenAiLlmClient)
+            assert client.provider == "openai"
+            assert client.model == settings.OPENAI_MODEL
+            assert client.service_tier == ""
+
+    def test_maps_openai_errors_to_llm_error_without_phi(self, settings: Any) -> None:
+        import httpx
+        import openai
+
+        from apps.pipeline.llm import LlmError, create_openai_client
+
+        mock_request = httpx.Request("POST", "https://api.openai.com/v1/chat/completions")
+        cases: list[tuple[Exception, str, bool, int | None]] = [
+            (openai.APITimeoutError(request=mock_request), "timeout", True, None),
+            (openai.APIConnectionError(message="SECRET_PHI_CONN", request=mock_request), "network", True, None),
+            (
+                openai.RateLimitError(
+                    "SECRET_PHI_429",
+                    response=httpx.Response(429, request=mock_request),
+                    body=None,
+                ),
+                "rate_limit",
+                True,
+                429,
+            ),
+            (
+                openai.AuthenticationError(
+                    "SECRET_PHI_401",
+                    response=httpx.Response(401, request=mock_request),
+                    body=None,
+                ),
+                "auth",
+                False,
+                401,
+            ),
+            (
+                openai.InternalServerError(
+                    "SECRET_PHI_503",
+                    response=httpx.Response(503, request=mock_request),
+                    body=None,
+                ),
+                "other",
+                True,
+                503,
+            ),
+        ]
+
+        for raw_exc, expected_kind, expected_transient, expected_status in cases:
+            with patch("openai.OpenAI") as mock_openai_cls:
+                mock_client = MagicMock()
+                mock_openai_cls.return_value = mock_client
+                mock_client.chat.completions.create.side_effect = raw_exc
+
+                client = create_openai_client()
+                with pytest.raises(LlmError) as exc_info:
+                    client.complete(system_prompt="sys", user_prompt="usr")
+
+                assert exc_info.value.kind == expected_kind
+                assert exc_info.value.transient is expected_transient
+                assert exc_info.value.status_code == expected_status
+                assert exc_info.value.error_code == f"llm_{expected_kind}"
+                assert "SECRET_PHI_" not in str(exc_info.value)
 
 
 class TestCreateOpenAiStrictSchemaClients:
