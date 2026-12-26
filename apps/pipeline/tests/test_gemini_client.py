@@ -22,6 +22,7 @@ from apps.pipeline.llm import (
     LlmError,
     OpenAiLlmClient,
     _normalize_gemini_json_schema,
+    create_gemini_client,
     create_llm1_v4_client,
     create_llm2_v4_client,
     map_google_genai_error,
@@ -287,6 +288,131 @@ class TestGoogleGenAIClient:
         config = mock_client.models.generate_content.call_args.kwargs["config"]
         assert config.thinking_config is None
         assert config.service_tier is None
+
+    def test_create_gemini_client_uses_flex_timeout_for_flex_tier_and_standard_otherwise(self, settings: Any) -> None:
+        settings.GEMINI_API_KEY = "gm-secret-flex"
+        settings.GEMINI_FLEX_TIMEOUT_SECONDS = 420
+        settings.GEMINI_STANDARD_TIMEOUT_SECONDS = 120
+        settings.GEMINI_THINKING_LEVEL = "low"
+
+        with patch("google.genai.Client") as mock_genai_cls:
+            settings.GEMINI_SERVICE_TIER = "flex"
+            flex_client = create_gemini_client(model="gemini-2.5-flash")
+            assert flex_client.service_tier == "flex"
+            assert flex_client.timeout_seconds == 420
+
+            settings.GEMINI_SERVICE_TIER = "standard"
+            std_client = create_gemini_client(model="gemini-2.5-flash")
+            assert std_client.service_tier == "standard"
+            assert std_client.timeout_seconds == 120
+
+            settings.GEMINI_SERVICE_TIER = ""
+            default_client = create_gemini_client(model="gemini-2.5-flash")
+            assert default_client.service_tier == ""
+            assert default_client.timeout_seconds == 120
+
+            settings.GEMINI_SERVICE_TIER = "flex"
+            explicit_client = create_gemini_client(model="gemini-2.5-flash", timeout_seconds=250)
+            assert explicit_client.service_tier == "flex"
+            assert explicit_client.timeout_seconds == 250
+
+        assert mock_genai_cls.call_args_list[0].kwargs == {
+            "api_key": "gm-secret-flex",
+            "http_options": {"timeout": 420_000},
+        }
+        assert mock_genai_cls.call_args_list[1].kwargs == {
+            "api_key": "gm-secret-flex",
+            "http_options": {"timeout": 120_000},
+        }
+        assert mock_genai_cls.call_args_list[2].kwargs == {
+            "api_key": "gm-secret-flex",
+            "http_options": {"timeout": 120_000},
+        }
+        assert mock_genai_cls.call_args_list[3].kwargs == {
+            "api_key": "gm-secret-flex",
+            "http_options": {"timeout": 250_000},
+        }
+
+    def test_with_overrides_returns_new_instance_preserves_attributes_and_never_exposes_api_key(
+        self, settings: Any
+    ) -> None:
+        settings.GEMINI_API_KEY = "gm-top-secret-xyz"
+        settings.GEMINI_FLEX_TIMEOUT_SECONDS = 420
+        settings.GEMINI_STANDARD_TIMEOUT_SECONDS = 120
+        settings.GEMINI_SERVICE_TIER = "flex"
+        settings.GEMINI_THINKING_LEVEL = "medium"
+
+        schema: dict[str, object] = {"type": "object", "properties": {"ok": {"type": "boolean"}}}
+
+        with patch("google.genai.Client") as mock_genai_cls:
+            flex_sdk = MagicMock(name="flex_sdk")
+            std_sdk = MagicMock(name="std_sdk")
+            mock_genai_cls.side_effect = [flex_sdk, std_sdk]
+
+            std_resp = MagicMock()
+            std_resp.text = '{"ok": true}'
+            std_sdk.models.generate_content.return_value = std_resp
+
+            original = create_gemini_client(model="gemini-2.5-pro", response_json_schema=schema)
+            overridden = original.with_overrides(service_tier="standard", timeout_seconds=120)
+
+            assert overridden is not original
+            assert original.service_tier == "flex"
+            assert original.timeout_seconds == 420
+            assert original._client is flex_sdk
+
+            assert overridden.service_tier == "standard"
+            assert overridden.timeout_seconds == 120
+            assert overridden._client is std_sdk
+            assert overridden.model == "gemini-2.5-pro"
+            assert overridden._thinking_level == "medium"
+            assert overridden._schema == original._schema
+            assert overridden._schema is not original._schema
+
+            assert "gm-top-secret-xyz" not in repr(original)
+            assert "gm-top-secret-xyz" not in repr(overridden)
+
+            result = overridden.complete(system_prompt="sys", user_prompt="usr")
+            assert result == '{"ok": true}'
+
+        assert mock_genai_cls.call_args_list[0].kwargs == {
+            "api_key": "gm-top-secret-xyz",
+            "http_options": {"timeout": 420_000},
+        }
+        assert mock_genai_cls.call_args_list[1].kwargs == {
+            "api_key": "gm-top-secret-xyz",
+            "http_options": {"timeout": 120_000},
+        }
+        call_kwargs = std_sdk.models.generate_content.call_args.kwargs
+        config = call_kwargs["config"]
+        assert config.service_tier == genai_types.ServiceTier.STANDARD
+        assert config.thinking_config is not None
+        assert config.thinking_config.thinking_level == genai_types.ThinkingLevel.MEDIUM
+        assert config.response_json_schema == overridden._schema
+
+    def test_with_overrides_without_timeout_reuses_http_client_and_validates_timeout(self, settings: Any) -> None:
+        settings.GEMINI_API_KEY = "gm-secret-reuse"
+        settings.GEMINI_SERVICE_TIER = "flex"
+        settings.GEMINI_FLEX_TIMEOUT_SECONDS = 420
+
+        with patch("google.genai.Client") as mock_genai_cls:
+            flex_sdk = MagicMock(name="flex_sdk")
+            mock_genai_cls.return_value = flex_sdk
+
+            original = create_gemini_client(model="gemini-2.5-flash")
+            tier_only = original.with_overrides(service_tier="standard")
+
+            assert mock_genai_cls.call_count == 1
+            assert tier_only is not original
+            assert tier_only._client is original._client
+            assert tier_only.timeout_seconds == 420
+            assert tier_only.service_tier == "standard"
+            assert original.service_tier == "flex"
+
+            with pytest.raises(ValueError, match="timeout_seconds"):
+                original.with_overrides(timeout_seconds=0)
+            with pytest.raises(ValueError, match="timeout_seconds"):
+                original.with_overrides(timeout_seconds=True)
 
 
 class TestLlmErrorAndMapGoogleGenAIError:

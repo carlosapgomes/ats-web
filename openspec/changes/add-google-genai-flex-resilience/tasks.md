@@ -11,7 +11,7 @@
 - [x] S1 — Lease dedicada `worker_llm`, settings Flex fail-closed em produção e Docker Compose
   Contract: slices/slice-001-worker-llm-lease-and-flex-settings.md
 
-- [ ] S2 — Módulo puro `flex_retry.py` e `GoogleGenAIClient.with_overrides` com timeout por tier
+- [x] S2 — Módulo puro `flex_retry.py` e `GoogleGenAIClient.with_overrides` com timeout por tier
   Contract: slices/slice-002-flex-retry-math-and-client-overrides.md
 
 - [ ] S3 — Orquestrador Flex resiliente, checkpoint `LLM_SUGGEST`, `Schedule.ONCE` e eventos na trilha

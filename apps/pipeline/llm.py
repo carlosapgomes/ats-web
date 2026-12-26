@@ -237,8 +237,14 @@ class OpenAiLlmClient:
         return content
 
 
+def _validate_positive_timeout(value: object, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{label} must be a positive integer")
+    return value
+
+
 class GoogleGenAIClient:
-    """Google GenAI (Gemini) standard client implementing LlmClient."""
+    """Google GenAI (Gemini) client implementing LlmClient."""
 
     provider: str = "gemini"
 
@@ -250,6 +256,8 @@ class GoogleGenAIClient:
         schema: dict[str, object] | None = None,
         service_tier: str = "",
         thinking_level: str = "",
+        api_key: str = "",
+        timeout_seconds: int | None = None,
     ) -> None:
         self._client = genai_client
         self._model = model_name
@@ -257,6 +265,52 @@ class GoogleGenAIClient:
         self.service_tier = service_tier
         self._thinking_level = thinking_level
         self._schema = schema
+        resolved_api_key = api_key
+        if not resolved_api_key:
+            candidate = getattr(getattr(genai_client, "_api_client", None), "api_key", None)
+            if isinstance(candidate, str):
+                resolved_api_key = candidate
+        self._api_key = resolved_api_key
+        self.timeout_seconds = timeout_seconds
+
+    def __repr__(self) -> str:
+        return (
+            f"GoogleGenAIClient(model={self._model!r}, "
+            f"service_tier={self.service_tier!r}, "
+            f"thinking_level={self._thinking_level!r}, "
+            f"timeout_seconds={self.timeout_seconds!r})"
+        )
+
+    def with_overrides(
+        self,
+        *,
+        service_tier: str | None = None,
+        timeout_seconds: int | None = None,
+    ) -> GoogleGenAIClient:
+        """Return a new client instance with overridden service_tier and/or timeout without mutating self."""
+        resolved_tier = self.service_tier if service_tier is None else service_tier.strip().lower()
+        if timeout_seconds is not None:
+            validated_timeout = _validate_positive_timeout(timeout_seconds, "timeout_seconds")
+            from google import genai
+
+            resolved_timeout: int | None = validated_timeout
+            new_client = genai.Client(
+                api_key=self._api_key,
+                http_options={"timeout": validated_timeout * 1000},
+            )
+        else:
+            resolved_timeout = self.timeout_seconds
+            new_client = self._client
+
+        return GoogleGenAIClient(
+            new_client,
+            self._model,
+            schema=copy.deepcopy(self._schema) if self._schema is not None else None,
+            service_tier=resolved_tier,
+            thinking_level=self._thinking_level,
+            api_key=self._api_key,
+            timeout_seconds=resolved_timeout,
+        )
 
     def complete(self, *, system_prompt: str, user_prompt: str) -> str:
         config_kwargs: dict[str, Any] = {
@@ -344,23 +398,34 @@ def create_gemini_client(
     *,
     model: str,
     response_json_schema: dict[str, object] | None = None,
+    timeout_seconds: int | None = None,
 ) -> GoogleGenAIClient:
-    """Create a standard GoogleGenAIClient from Django settings."""
+    """Create a GoogleGenAIClient from Django settings."""
     from google import genai
 
     api_key = str(getattr(settings, "GEMINI_API_KEY", "") or getattr(settings, "GOOGLE_API_KEY", "") or "").strip()
-    timeout_raw = getattr(settings, "GEMINI_STANDARD_TIMEOUT_SECONDS", 120)
-    if isinstance(timeout_raw, bool) or not isinstance(timeout_raw, int) or timeout_raw <= 0:
-        raise ValueError("GEMINI_STANDARD_TIMEOUT_SECONDS must be a positive integer")
-    service_tier = str(getattr(settings, "GEMINI_SERVICE_TIER", "") or "").strip()
+    service_tier = str(getattr(settings, "GEMINI_SERVICE_TIER", "") or "").strip().lower()
     thinking_level = str(getattr(settings, "GEMINI_THINKING_LEVEL", "") or "").strip()
+
+    if timeout_seconds is not None:
+        resolved_timeout = _validate_positive_timeout(timeout_seconds, "timeout_seconds")
+    elif service_tier == "flex":
+        resolved_timeout = _validate_positive_timeout(
+            getattr(settings, "GEMINI_FLEX_TIMEOUT_SECONDS", 420),
+            "GEMINI_FLEX_TIMEOUT_SECONDS",
+        )
+    else:
+        resolved_timeout = _validate_positive_timeout(
+            getattr(settings, "GEMINI_STANDARD_TIMEOUT_SECONDS", 120),
+            "GEMINI_STANDARD_TIMEOUT_SECONDS",
+        )
 
     normalized_schema = (
         _normalize_gemini_json_schema(response_json_schema) if response_json_schema is not None else None
     )
     client = genai.Client(
         api_key=api_key,
-        http_options={"timeout": timeout_raw * 1000},
+        http_options={"timeout": resolved_timeout * 1000},
     )
     return GoogleGenAIClient(
         client,
@@ -368,6 +433,8 @@ def create_gemini_client(
         schema=normalized_schema,
         service_tier=service_tier,
         thinking_level=thinking_level,
+        api_key=api_key,
+        timeout_seconds=resolved_timeout,
     )
 
 
