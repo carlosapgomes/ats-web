@@ -16,7 +16,7 @@
 - [x] S2 — Segredos `*_FILE` compartilhados, settings fail-closed em produção e Docker Compose
   Contract: slices/slice-002-settings-fail-closed-and-compose.md
 
-- [ ] S3 — Metadados técnicos `Case.llm_execution_metadata`, payloads `LLM1_OK`/`LLM2_OK` e comando `manage.py llm_check`
+- [x] S3 — Metadados técnicos `Case.llm_execution_metadata`, payloads `LLM1_OK`/`LLM2_OK` e comando `manage.py llm_check`
   Contract: slices/slice-003-execution-metadata-and-llm-check.md
 
 ## 2. Gate final (uma vez após todos os slices)

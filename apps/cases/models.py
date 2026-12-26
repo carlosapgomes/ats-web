@@ -173,6 +173,7 @@ class Case(models.Model):
     structured_data = models.JSONField(blank=True, null=True)
     summary_text = models.TextField(blank=True)
     suggested_action = models.JSONField(blank=True, null=True)
+    llm_execution_metadata = models.JSONField(default=dict, blank=True)
     # Derived canonical priority signals — versioned projection, NOT an LLM
     # artifact (kept outside structured_data/suggested_action).
     priority_signals = models.JSONField(default=list, blank=True)

@@ -444,6 +444,17 @@ def _build_llm2_structured_data_view(
     return view
 
 
+def _extract_client_metadata(client: LlmClient) -> tuple[str, str, str]:
+    """Extract strictly technical (provider, model, service_tier) from an LLM client."""
+    raw_provider = getattr(client, "provider", None)
+    raw_model = getattr(client, "model", None)
+    raw_tier = getattr(client, "service_tier", None)
+    provider = str(raw_provider).strip() if isinstance(raw_provider, str) and raw_provider.strip() else "injected"
+    model = str(raw_model).strip() if isinstance(raw_model, str) and raw_model.strip() else ""
+    service_tier = str(raw_tier).strip() if isinstance(raw_tier, str) and raw_tier.strip() else ""
+    return provider, model, service_tier
+
+
 def _run_v4_pipeline(
     *,
     case: Case,
@@ -517,6 +528,11 @@ def _run_v4_pipeline(
 
     case.structured_data = result1.structured_data
     case.summary_text = result1.summary_text
+    provider1, model1, tier1 = _extract_client_metadata(client_llm1)
+    case.llm_execution_metadata = {
+        "provider": provider1,
+        "llm1": {"model": model1, "service_tier": tier1},
+    }
 
     # ── 2. Detecção + reconciliação (D7) ───────────────────────────────
     detection = detect_requested_procedures_v4(
@@ -673,7 +689,14 @@ def _run_v4_pipeline(
     case.llm1_complete(
         success=True,
         user=None,
-        payload=_build_v4_llm1_ok_payload(case, result1, identity_status=identity.status, masked_counts=masked_counts),
+        payload=_build_v4_llm1_ok_payload(
+            case,
+            result1,
+            identity_status=identity.status,
+            masked_counts=masked_counts,
+            provider=provider1,
+            model=model1,
+        ),
     )
     case.save()
 
@@ -870,6 +893,13 @@ def _run_v4_pipeline(
         case.suggested_action["procedure_precedence"] = precedence_metadata
     if precedence_rules:
         case.suggested_action["procedure_precedence_rules"] = precedence_rules
+    provider2, model2, tier2 = _extract_client_metadata(client_llm2)
+    top_provider = provider1 if provider1 != "injected" else provider2
+    case.llm_execution_metadata = {
+        "provider": top_provider,
+        "llm1": {"model": model1, "service_tier": tier1},
+        "llm2": {"model": model2, "service_tier": tier2},
+    }
     case.save()
 
     # ── 11. Transições finais (LLM_SUGGEST → R2_POST_WIDGET → WAIT_DOCTOR) ─
@@ -885,6 +915,8 @@ def _run_v4_pipeline(
             prompt_system_version=sp2_version,
             prompt_user_version=ut2_version,
             detected_procedure_types=detected_types,
+            provider=provider2,
+            model=model2,
         ),
     )
     case.save()
@@ -898,6 +930,8 @@ def _build_v4_llm1_ok_payload(
     *,
     identity_status: str = "",
     masked_counts: dict[str, int] | None = None,
+    provider: str = "injected",
+    model: str = "",
 ) -> dict[str, object]:
     """Payload enxuto de LLM1_OK para contrato 4.0 (sem texto clínico integral)."""
     return {
@@ -910,6 +944,8 @@ def _build_v4_llm1_ok_payload(
         "prompt_system_version": result1.prompt_system_version,
         "prompt_user_name": result1.prompt_user_name,
         "prompt_user_version": result1.prompt_user_version,
+        "provider": provider,
+        "model": model,
     }
 
 
@@ -919,6 +955,8 @@ def _build_v4_llm2_ok_payload(
     prompt_system_version: int,
     prompt_user_version: int,
     detected_procedure_types: tuple[str, ...],
+    provider: str = "injected",
+    model: str = "",
 ) -> dict[str, object]:
     """Payload enxuto de LLM2_OK para contrato 4.0 (R8, sem texto clínico)."""
     return {
@@ -928,6 +966,8 @@ def _build_v4_llm2_ok_payload(
         "prompt_user_name": "exam_llm2_user",
         "prompt_user_version": prompt_user_version,
         "detected_procedures": list(detected_procedure_types),
+        "provider": provider,
+        "model": model,
     }
 
 
