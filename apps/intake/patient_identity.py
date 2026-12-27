@@ -43,9 +43,16 @@ _KNOWN_LABEL_PREFIXES: tuple[str, ...] = (
 )
 _NAME_SUFFIX_PATTERN = re.compile(r"\s+-\s+Idade\b.*$", flags=re.IGNORECASE | re.DOTALL)
 _CNS_LABEL_PATTERN = re.compile(r"\bCNS\s*:\s*([^\n]*)", flags=re.IGNORECASE)
+_CNS_15_DIGIT_ONLY_PATTERN = re.compile(r"^[0-9 \t.\-]+$")
 _SOCIAL_LABEL_PATTERN = re.compile(r"\bNome\s+Social\s*:\s*([^\n]*)", flags=re.IGNORECASE)
 _PACIENTE_LINE_PATTERN = re.compile(r"^Paciente\s*:\s*(.*)$", flags=re.IGNORECASE)
 _NON_NAME_CHARS = re.compile(r"[^A-Za-zÀ-ÖØ-öø-ÿ'’\-\s]")
+_REPORT_TITLE_NORMALIZED = "relatorio de ocorrencias"
+_CLINICAL_SECTION_LABELS: tuple[str, ...] = (
+    "motivo da solicitacao",
+    "complemento da solicitacao",
+    "resumo clinico",
+)
 
 _ACCENT_CLASSES: dict[str, str] = {}
 for _chars, _cls in (
@@ -99,8 +106,11 @@ def extract_patient_identity(text: str) -> PatientIdentity:
 
     Apenas a primeira ocorrência de ``Nome Social:`` é autoritativa (o
     cabeçalho repete por página e, nas páginas seguintes, a linha seguinte
-    ao rótulo pode ser texto clínico). Divergências entre cabeçalhos
-    repetidos tornam o resultado ``ambiguous`` (falha fechada).
+    ao rótulo pode ser texto clínico). Candidatos estruturados de cabeçalho
+    têm precedência sobre ocorrências ``Paciente:`` inline no corpo, e ruído
+    não-15-dígitos após ``CNS:`` fora do cabeçalho é ignorado. Divergências
+    entre cabeçalhos repetidos (ou entre múltiplos valores 15 dígitos)
+    tornam o resultado ``ambiguous`` (falha fechada).
     """
     ambiguous = False
     names: list[str] = []
@@ -311,9 +321,42 @@ def _clean_name_candidate(raw: str) -> str | None:
     return candidate if _is_name_like(candidate) else None
 
 
+def _is_clinical_section_start(normalized_line: str) -> bool:
+    for label in _CLINICAL_SECTION_LABELS:
+        if (
+            normalized_line == label
+            or normalized_line.startswith(f"{label}:")
+            or normalized_line.startswith(f"{label} :")
+        ):
+            return True
+    return False
+
+
+def _split_header_and_body_lines(lines: list[str]) -> tuple[list[str], list[str]]:
+    header_lines: list[str] = []
+    body_lines: list[str] = []
+    in_header = False
+    for line in lines:
+        normalized = _normalize(line)
+        if normalized == _REPORT_TITLE_NORMALIZED:
+            in_header = True
+            header_lines.append(line)
+            continue
+        if in_header and _is_clinical_section_start(normalized):
+            in_header = False
+            body_lines.append(line)
+            continue
+        if in_header:
+            header_lines.append(line)
+        else:
+            body_lines.append(line)
+    return header_lines, body_lines
+
+
 def _extract_names(text: str) -> tuple[str | None, bool]:
     lines = (text or "").splitlines()
-    candidates: list[str] = []
+    anchored_candidates: list[str] = []
+    inline_candidates: list[str] = []
     saw_paciente_label = False
     for index, line in enumerate(lines):
         match = _PACIENTE_LINE_PATTERN.match(line.strip())
@@ -322,14 +365,15 @@ def _extract_names(text: str) -> tuple[str | None, bool]:
         saw_paciente_label = True
         inline = _clean_name_candidate(match.group(1))
         if inline is not None:
-            candidates.append(inline)
+            inline_candidates.append(inline)
             continue
         if match.group(1).strip():
             continue  # valor após o rótulo que não é nome: não inventar
         if index > 0:
             before = _clean_name_candidate(lines[index - 1])
             if before is not None:
-                candidates.append(before)
+                anchored_candidates.append(before)
+    candidates = anchored_candidates if anchored_candidates else inline_candidates
     if not candidates:
         return None, saw_paciente_label
     distinct = {_normalize(candidate) for candidate in candidates}
@@ -338,10 +382,9 @@ def _extract_names(text: str) -> tuple[str | None, bool]:
     return candidates[0], False
 
 
-def _extract_cns(text: str) -> tuple[str | None, bool]:
-    values: set[str] = set()
+def _scan_strict_cns(source: str, values: set[str]) -> bool:
     ambiguous = False
-    for match in _CNS_LABEL_PATTERN.finditer(text or ""):
+    for match in _CNS_LABEL_PATTERN.finditer(source):
         raw = match.group(1).strip()
         if not raw or "cadastrado" in _normalize(raw):
             continue
@@ -350,6 +393,23 @@ def _extract_cns(text: str) -> tuple[str | None, bool]:
             values.add(digits)
         elif digits:
             ambiguous = True
+    return ambiguous
+
+
+def _extract_cns(text: str) -> tuple[str | None, bool]:
+    values: set[str] = set()
+    header_lines, body_lines = _split_header_and_body_lines((text or "").splitlines())
+    if header_lines:
+        ambiguous = _scan_strict_cns("\n".join(header_lines), values)
+        for match in _CNS_LABEL_PATTERN.finditer("\n".join(body_lines)):
+            raw = match.group(1).strip()
+            if not raw or _CNS_15_DIGIT_ONLY_PATTERN.fullmatch(raw) is None:
+                continue
+            digits = re.sub(r"\D", "", raw)
+            if len(digits) == 15:
+                values.add(digits)
+    else:
+        ambiguous = _scan_strict_cns(text or "", values)
     if len(values) > 1:
         return None, True
     return (next(iter(values)) if values else None), ambiguous

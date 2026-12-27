@@ -84,6 +84,35 @@ class TestExtractPatientIdentity:
         text = HEADER + "\nCNS: 700999988887777\n"
         assert extract_patient_identity(text).status == "ambiguous"
 
+    def test_inline_paciente_in_clinical_body_does_not_override_header_anchor(self) -> None:
+        for body_line in ("Paciente: evoluindo bem sem queixas\n", "Paciente: Outro Texto Clinico\n"):
+            text = HEADER + "\n" + body_line + "\n" + HEADER
+            identity = extract_patient_identity(text)
+            assert identity.status == "extracted"
+            assert identity.name == NAME
+
+    def test_divergent_inline_paciente_without_header_anchor_is_ambiguous(self) -> None:
+        text = f"Paciente: {NAME}\nPaciente: Outra Pessoa Teste\n"
+        identity = extract_patient_identity(text)
+        assert identity.status == "ambiguous"
+        assert identity.name is None
+
+    def test_cns_noise_in_clinical_body_does_not_make_header_cns_ambiguous(self) -> None:
+        text = HEADER + "CNS: pendente (solicitado em 12/12/2026)\n" + "CNS: não informado, idade 54 anos, PA 120x80\n"
+        identity = extract_patient_identity(text)
+        assert identity.status == "extracted"
+        assert identity.cns == CNS
+
+    def test_cns_noise_in_clinical_body_with_header_nao_cadastrado_stays_extracted(self) -> None:
+        text = HEADER.replace(CNS, "não cadastrado") + "CNS: pendente (solicitado em 12/12/2026)\n"
+        identity = extract_patient_identity(text)
+        assert identity.status == "extracted"
+        assert identity.cns is None
+
+    def test_divergent_header_cns_across_pages_is_ambiguous(self) -> None:
+        text = HEADER + "\n" + HEADER.replace(CNS, "700999988887777")
+        assert extract_patient_identity(text).status == "ambiguous"
+
     def test_social_inline(self) -> None:
         identity = extract_patient_identity(f"Nome Social: {SOCIAL}\nCentral. Reg.:\n")
         assert identity.social_name == SOCIAL
