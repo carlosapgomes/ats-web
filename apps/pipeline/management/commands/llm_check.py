@@ -18,7 +18,7 @@ from django.core.management.base import BaseCommand, CommandError
 from apps.pipeline import llm as pipeline_llm
 from apps.pipeline.llm import LlmClient, LlmError, resolve_llm_provider, resolve_stage_model
 
-_VALID_GEMINI_SERVICE_TIERS = frozenset({"", "standard"})
+_VALID_GEMINI_SERVICE_TIERS = frozenset({"", "standard", "flex"})
 _VALID_GEMINI_THINKING_LEVELS = frozenset({"", "minimal", "low", "medium", "high"})
 _STAGES: tuple[Literal["llm1", "llm2"], ...] = ("llm1", "llm2")
 
@@ -70,6 +70,10 @@ def _validate_config() -> _LlmCheckConfig:
         timeout = getattr(settings, "GEMINI_STANDARD_TIMEOUT_SECONDS", 120)
         if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
             raise CommandError("GEMINI_STANDARD_TIMEOUT_SECONDS deve ser um inteiro positivo (> 0).")
+        if service_tier == "flex":
+            flex_timeout = getattr(settings, "GEMINI_FLEX_TIMEOUT_SECONDS", 420)
+            if isinstance(flex_timeout, bool) or not isinstance(flex_timeout, int) or flex_timeout <= 0:
+                raise CommandError("GEMINI_FLEX_TIMEOUT_SECONDS deve ser um inteiro positivo (> 0).")
         return _LlmCheckConfig(
             provider=provider,
             models=models,

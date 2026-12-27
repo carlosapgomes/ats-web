@@ -89,11 +89,38 @@ class TestLlmCheckConfigOnly:
         settings.LLM_PROVIDER = "gemini"
         settings.GEMINI_API_KEY = "gm-key"
         settings.GEMINI_MODEL = "gemini-2.5-flash"
-        settings.GEMINI_SERVICE_TIER = "flex"
+        settings.GEMINI_SERVICE_TIER = "batch"
         settings.GEMINI_THINKING_LEVEL = "low"
         settings.GEMINI_STANDARD_TIMEOUT_SECONDS = 120
 
         with pytest.raises(CommandError, match="GEMINI_SERVICE_TIER"):
+            call_command("llm_check", "--config-only", stdout=StringIO(), stderr=StringIO())
+
+    def test_config_only_accepts_gemini_flex_tier(self, settings: Any) -> None:
+        settings.LLM_PROVIDER = "gemini"
+        settings.GEMINI_API_KEY = "gm-key"
+        settings.GEMINI_MODEL = "gemini-2.5-flash"
+        settings.GEMINI_SERVICE_TIER = "flex"
+        settings.GEMINI_THINKING_LEVEL = "low"
+        settings.GEMINI_STANDARD_TIMEOUT_SECONDS = 120
+        settings.GEMINI_FLEX_TIMEOUT_SECONDS = 420
+
+        out = StringIO()
+        call_command("llm_check", "--config-only", stdout=out, stderr=StringIO())
+        output = out.getvalue()
+        assert "service_tier=flex" in output
+
+    @pytest.mark.parametrize("bad_timeout", [0, -10, False, "420"])
+    def test_config_only_fails_on_invalid_flex_timeout(self, settings: Any, bad_timeout: Any) -> None:
+        settings.LLM_PROVIDER = "gemini"
+        settings.GEMINI_API_KEY = "gm-key"
+        settings.GEMINI_MODEL = "gemini-2.5-flash"
+        settings.GEMINI_SERVICE_TIER = "flex"
+        settings.GEMINI_THINKING_LEVEL = "low"
+        settings.GEMINI_STANDARD_TIMEOUT_SECONDS = 120
+        settings.GEMINI_FLEX_TIMEOUT_SECONDS = bad_timeout
+
+        with pytest.raises(CommandError, match="GEMINI_FLEX_TIMEOUT_SECONDS"):
             call_command("llm_check", "--config-only", stdout=StringIO(), stderr=StringIO())
 
 
