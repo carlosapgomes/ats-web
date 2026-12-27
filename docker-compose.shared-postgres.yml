@@ -26,9 +26,6 @@ x-runtime-environment: &runtime-environment
   INTRANET_IP_RANGE: ${INTRANET_IP_RANGE:-}
   APP_DISPLAY_NAME: ${APP_DISPLAY_NAME:-ATS Web}
   CSRF_TRUSTED_ORIGINS: ${CSRF_TRUSTED_ORIGINS:-}
-  OPENAI_API_KEY: ${OPENAI_API_KEY:?Set OPENAI_API_KEY}
-  OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o}
-  OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com/v1}
   EMAIL_BACKEND: ${EMAIL_BACKEND:-django.core.mail.backends.smtp.EmailBackend}
   EMAIL_HOST: ${EMAIL_HOST:-smtp.example.invalid}
   EMAIL_PORT: ${EMAIL_PORT:-587}
@@ -87,10 +84,32 @@ services:
   worker:
     <<: *runtime-service
     command: uv run python manage.py qcluster --settings=config.settings.prod
+    mem_limit: ${WORKER_LLM_MEM_LIMIT:-1024m}
     environment:
       <<: *runtime-environment
       DB_APPLICATION_NAME: ats-web-llm-worker
       Q_CLUSTER_NAME: llm
+      LLM_PROVIDER: ${LLM_PROVIDER:-openai}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_API_KEY_FILE: ${OPENAI_API_KEY_FILE:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com/v1}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_API_KEY_FILE: ${GEMINI_API_KEY_FILE:-}
+      GOOGLE_API_KEY: ${GOOGLE_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-2.5-flash}
+      LLM1_MODEL: ${LLM1_MODEL:-}
+      LLM2_MODEL: ${LLM2_MODEL:-}
+      GEMINI_SERVICE_TIER: ${GEMINI_SERVICE_TIER:-}
+      GEMINI_THINKING_LEVEL: ${GEMINI_THINKING_LEVEL:-}
+      GEMINI_STANDARD_TIMEOUT_SECONDS: ${GEMINI_STANDARD_TIMEOUT_SECONDS:-120}
+      GEMINI_FLEX_TIMEOUT_SECONDS: ${GEMINI_FLEX_TIMEOUT_SECONDS:-420}
+      GEMINI_FLEX_SLA_SECONDS: ${GEMINI_FLEX_SLA_SECONDS:-900}
+      GEMINI_FLEX_FALLBACK_TO_STANDARD: ${GEMINI_FLEX_FALLBACK_TO_STANDARD:-true}
+      CASE_LOCK_LEASE_SECONDS_LLM: ${CASE_LOCK_LEASE_SECONDS_LLM:-600}
+      Q_CLUSTER_LLM_WORKERS: ${Q_CLUSTER_LLM_WORKERS:-4}
+      Q_CLUSTER_LLM_TIMEOUT: ${Q_CLUSTER_LLM_TIMEOUT:-1080}
+      Q_CLUSTER_LLM_RETRY: ${Q_CLUSTER_LLM_RETRY:-1200}
     networks:
       - shared_postgres
       - egress
