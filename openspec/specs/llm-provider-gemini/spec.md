@@ -80,12 +80,21 @@ alinhando `OpenAiLlmClient` aos mesmos contratos de erro.
 O sistema MUST resolver a credencial Gemini com precedência
 `GEMINI_API_KEY_FILE` > `GEMINI_API_KEY` > `GOOGLE_API_KEY`, falhar fechado em
 `config/settings/prod.py` com `ImproperlyConfigured` para configurações
-inválidas de LLM ou `Q_CLUSTER` e permitir `LLM_PROVIDER=gemini` no Docker
-Compose sem exigir `OPENAI_API_KEY`.
+inválidas de LLM (`LLM_PROVIDER`, `GEMINI_SERVICE_TIER` em `""|standard|flex`,
+`GEMINI_THINKING_LEVEL`, timeouts/SLA `<= 0`, `lease <= flex_timeout` no modo
+`flex`) ou `Q_CLUSTER` (`retry <= timeout`), e permitir `LLM_PROVIDER=gemini`
+no Docker Compose sem exigir `OPENAI_API_KEY`.
+
+#### Scenario: Boot de produção aceita `flex` apenas quando invariantes fecham
+
+- **GIVEN** `config.settings.prod` carregado com `LLM_PROVIDER="gemini"` e `GEMINI_SERVICE_TIER="flex"`
+- **WHEN** `CASE_LOCK_LEASE_SECONDS_LLM <= GEMINI_FLEX_TIMEOUT_SECONDS`
+- **THEN** `ImproperlyConfigured` é levantado no boot
+- **AND** quando `CASE_LOCK_LEASE_SECONDS_LLM > GEMINI_FLEX_TIMEOUT_SECONDS` e todos os timeouts/SLA são `> 0` com `retry > timeout`, o boot passa.
 
 #### Scenario: Boot de produção rejeita configurações inválidas
 
-- **GIVEN** `config.settings.prod` carregado com `LLM_PROVIDER` inválido, `GEMINI_SERVICE_TIER="flex"`, `GEMINI_THINKING_LEVEL` inválido, `GEMINI_STANDARD_TIMEOUT_SECONDS <= 0` ou `retry <= timeout` em `Q_CLUSTER`/`ALT_CLUSTERS`
+- **GIVEN** `config.settings.prod` carregado com `LLM_PROVIDER` inválido, `GEMINI_SERVICE_TIER` inválido, `GEMINI_THINKING_LEVEL` inválido, qualquer timeout/SLA `<= 0` ou `retry <= timeout` em `Q_CLUSTER`/`ALT_CLUSTERS`
 - **WHEN** o módulo de settings é inicializado
 - **THEN** `ImproperlyConfigured` é levantado indicando o parâmetro inválido.
 
@@ -131,3 +140,65 @@ módulos fora de `apps/pipeline/` importem `google.genai`.
 - **GIVEN** a árvore de código Python em `apps/` e `config/`
 - **WHEN** o teste AST de isolamento é executado
 - **THEN** nenhum arquivo fora de `apps/pipeline/` importa `google.genai`.
+
+### Requirement: Lease dedicada `worker_llm` para execução do pipeline
+
+O sistema MUST oferecer helpers atômicos de lock de sistema (`worker_llm`)
+com duração configurada por `CASE_LOCK_LEASE_SECONDS_LLM`, sem exigir FK de
+usuário humano e sem interferir em locks humanos ativos.
+
+#### Scenario: Worker adquire, renova e libera lease sem interferir em lock humano
+
+- **GIVEN** um caso em `LLM_STRUCT` ou `LLM_SUGGEST` sem lock ativo
+- **WHEN** `claim_worker_case_lock` é chamado
+- **THEN** retorna `acquired=True` com `locked_by=None`, `lock_context="worker_llm"` e `lock_role="system"`
+- **AND** uma segunda tentativa concorrente retorna `acquired=False` enquanto `locked_until > now`
+- **AND** `renew_worker_case_lock` e `release_worker_case_lock` exigem token correspondente.
+
+### Requirement: Resiliência Flex não-bloqueante com checkpoint e promoção
+
+No modo `LLM_PROVIDER="gemini"` e `GEMINI_SERVICE_TIER="flex"`, o pipeline
+MUST reagendar falhas transitórias via `Schedule.ONCE` sem `time.sleep`,
+reaproveitar `CaseStatus.LLM_SUGGEST` sem rechamar `LLM1`, promover para
+`standard` ao esgotar o SLA e registrar eventos técnicos auditáveis sem PHI.
+
+#### Scenario: `503` em `LLM1` dentro do SLA agenda retry e libera lease
+
+- **GIVEN** caso em `LLM_STRUCT` com Flex ativo e SLA restante suficiente
+- **WHEN** `LLM1` levanta `LlmError(transient=True, status_code=503)`
+- **THEN** um `Schedule.ONCE` (`llm-flex-retry:{case_id}`) é agendado no cluster `llm`
+- **AND** o evento `CASE_LLM_RETRY_SCHEDULED` é gravado sem PHI
+- **AND** a lease `worker_llm` é liberada sem `time.sleep`.
+
+#### Scenario: `503` em `LLM2` retoma de `LLM_SUGGEST` sem rechamar `LLM1`
+
+- **GIVEN** caso em `LLM_SUGGEST` com `structured_data` persistido
+- **WHEN** o retry executa novamente `run_pipeline`
+- **THEN** `LLM1` não é chamado novamente
+- **AND** `LLM2` conclui e o caso avança para `WAIT_DOCTOR`.
+
+#### Scenario: SLA esgotado promove para `standard` com retry curto único
+
+- **GIVEN** modo Flex ativo com `GEMINI_FLEX_FALLBACK_TO_STANDARD=True` e SLA restante `< 30s`
+- **WHEN** ocorre falha transitória em `flex`
+- **THEN** o orquestrador promove imediatamente para `standard` gravando `CASE_LLM_FALLBACK_STANDARD` e `flex_fallback_used=True`
+- **AND** se o `standard` falhar transitoriamente, agenda exatamente 1 retry de `30s` e falha na segunda ocorrência.
+
+#### Scenario: Erro permanente falha imediatamente e modo não-Flex mantém legado
+
+- **GIVEN** `LlmError(transient=False)` (ex.: HTTP `400`) em modo Flex ou qualquer erro fora do modo Flex
+- **WHEN** o pipeline captura o erro
+- **THEN** nenhum `Schedule.ONCE` é criado e o caso transita imediatamente para `FAILED`.
+
+### Requirement: Recuperação de casos presos em processamento LLM
+
+O sistema MUST fornecer `recover_stale_llm_cases` (função e management
+command) para re-enfileirar no cluster `llm` apenas casos presos elegíveis em
+`LLM_STRUCT`/`LLM_SUGGEST`, preservando `CLEANED`, revisão manual, locks
+ativos e `Schedule` pendentes.
+
+#### Scenario: Comando re-enfileira apenas casos presos elegíveis
+
+- **GIVEN** casos em `LLM_STRUCT` preso, `LLM_SUGGEST` preso, `CLEANED`, `manual_review_required=True`, com lock ativo e com `Schedule` pendente
+- **WHEN** `manage.py recover_stale_llm_cases` executa
+- **THEN** apenas os casos presos elegíveis sem lock/schedule/revisão manual são re-enfileirados no cluster `llm`.
