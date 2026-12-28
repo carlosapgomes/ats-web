@@ -200,7 +200,7 @@ class Llm1ClinicalFlags(StrictModel):
 class Llm1Comorbidity(StrictModel):
     """Explicit comorbidity/clinical background described in the source report."""
 
-    name: str = Field(min_length=1, max_length=120)
+    name: str = Field(min_length=1, max_length=250)
     source_text_hint: str | None = None
 
 
@@ -211,12 +211,12 @@ class Llm1Medication(StrictModel):
     recommends suspension, dose or pharmacological window.
     """
 
-    name: str = Field(min_length=1, max_length=120)
+    name: str = Field(min_length=1, max_length=250)
     normalized_name: str | None = None
     medication_class: MedicationClass
     use_status: MedicationUseStatus
-    last_dose_or_schedule: str | None = Field(default=None, max_length=200)
-    source_text_hint: str = Field(min_length=1, max_length=300)
+    last_dose_or_schedule: str | None = Field(default=None, max_length=1000)
+    source_text_hint: str = Field(min_length=1, max_length=2000)
 
     @field_validator("name", "source_text_hint")
     @classmethod

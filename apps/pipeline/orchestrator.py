@@ -1541,6 +1541,42 @@ def _chains_raw_input_error(error: BaseException) -> bool:
     return False
 
 
+def _pydantic_validation_summary(error: Exception) -> str:
+    """Resumo seguro (somente ``loc:type``, ate 5 itens) de ValidationError na cadeia.
+
+    Nunca inclui ``input``, ``msg``, ``ctx`` ou chaves desconhecidas/arbitrarias
+    (``extra_forbidden``) para evitar vazamento de PHI em log.
+    """
+    import re
+
+    from pydantic import ValidationError
+
+    safe_segment_re = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, ValidationError):
+            parts: list[str] = []
+            for err in current.errors()[:5]:
+                err_type = str(err.get("type", "unknown"))
+                raw_loc = list(err.get("loc", ()))
+                safe_loc: list[str] = []
+                for idx, item in enumerate(raw_loc):
+                    seg = str(item)
+                    if err_type == "extra_forbidden" and idx == len(raw_loc) - 1:
+                        safe_loc.append("<extra>")
+                    elif safe_segment_re.fullmatch(seg):
+                        safe_loc.append(seg)
+                    else:
+                        safe_loc.append("<key>")
+                loc = ".".join(safe_loc)
+                parts.append(f"{loc}:{err_type}" if loc else err_type)
+            return ", ".join(parts)
+        current = current.__cause__ or current.__context__
+    return ""
+
+
 def _safe_failure_message(error: Exception) -> str:
     """Mensagem tecnica limitada; nunca stringifica erro de banco/validacao (R3/R6).
 
@@ -1592,14 +1628,17 @@ def _record_pipeline_failure(*, case_id: uuid.UUID, error: Exception, skip_if_cl
     error_code = getattr(error, "error_code", type(error).__name__)
     stage = getattr(error, "stage", "unknown")
     safe_message = _safe_failure_message(error)
+    validation_summary = _pydantic_validation_summary(error)
+    validation_suffix = f" validation=[{validation_summary}]" if validation_summary else ""
     # Sem exc_info: o traceback da excecao original pode carregar str() com
     # CONTEXT clinico do driver; a mensagem aqui e sempre tecnica/segura.
     logger.error(
-        "Pipeline failed for case %s: [%s stage=%s] %s",
+        "Pipeline failed for case %s: [%s stage=%s] %s%s",
         case_id,
         error_code,
         stage,
         safe_message,
+        validation_suffix,
     )
     with transaction.atomic():
         fresh = Case.objects.select_for_update().get(case_id=case_id)

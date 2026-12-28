@@ -73,8 +73,8 @@ AbdominalImagingModalityV3 = Literal["ultrasound", "ct", "mri", "mrcp", "other"]
 AbdominalAnatomicalSiteV3 = Literal["abdomen", "upper_abdomen", "hepatobiliary", "unspecified", "other"]
 FindingPresentV3 = Literal["yes", "no", "unknown"]
 
-MAX_EVIDENCE_CONTEXT_EXCERPT_LENGTH = 400
-MAX_FINDING_EXCERPT_LENGTH = 200
+MAX_EVIDENCE_CONTEXT_EXCERPT_LENGTH = 4000
+MAX_FINDING_EXCERPT_LENGTH = 2000
 
 
 class AbdominalImagingEvidenceV3(StrictModel):

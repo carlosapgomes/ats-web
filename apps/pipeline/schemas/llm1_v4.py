@@ -53,7 +53,7 @@ UrgencyV4 = Literal["eletivo", "urgente", "emergente", "indefinido"]
 ColonoscopySubtypeV4 = Literal["standard", "unknown"]
 
 MAX_REQUESTED_PROCEDURES_V4 = 10
-MAX_DILATION_SITE_EXCERPT_LENGTH = 200
+MAX_DILATION_SITE_EXCERPT_LENGTH = 2000
 MAX_INFECTION_EVIDENCE_ITEMS = 20
 
 # ── Detalhe de EDA + Dilatação (D6) ─────────────────────────────────────────

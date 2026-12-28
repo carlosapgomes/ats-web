@@ -185,9 +185,9 @@ class TestLlm1V2Schema:
             )
 
     def test_evidence_spans_are_bounded(self) -> None:
-        from apps.pipeline.schemas.llm1_v2 import Llm1ResponseV2
+        from apps.pipeline.schemas.llm1_v2 import MAX_EVIDENCE_EXCERPT_LENGTH, Llm1ResponseV2
 
-        long_excerpt = "X" * 500
+        long_excerpt = "X" * (MAX_EVIDENCE_EXCERPT_LENGTH + 1)
         with pytest.raises(ValidationError):
             Llm1ResponseV2.model_validate(
                 _llm1_v2_payload(procedures=[_eda_procedure(evidence_spans=[_evidence_span(excerpt=long_excerpt)])])

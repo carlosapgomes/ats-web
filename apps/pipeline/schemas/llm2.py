@@ -14,7 +14,7 @@ class StrictModel(BaseModel):
 
 
 class Llm2Rationale(StrictModel):
-    short_reason: str = Field(max_length=280)
+    short_reason: str = Field(max_length=1000)
     details: list[str] = Field(min_length=2, max_length=6)
     missing_info_questions: list[str] = Field(max_length=6)
 
