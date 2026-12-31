@@ -42,12 +42,13 @@ from apps.pipeline.schemas.llm1 import (
     StrictModel,
 )
 from apps.pipeline.schemas.llm1_v2 import (
+    MAX_EVIDENCE_SPANS_PER_PROCEDURE as MAX_EVIDENCE_SPANS_PER_PROCEDURE,
+)
+from apps.pipeline.schemas.llm1_v2 import (
     EdaIndicationCategoryV2,
     Llm1ColonoscopyProcedureV2,
     Llm1ProcedureEvidenceSpanV2,
 )
-
-MAX_EVIDENCE_SPANS_PER_PROCEDURE = 3
 
 # D5: em 3.0 Ecoendoscopia NÃO é subtipo de EDA. O item EDA do contrato 3.0
 # reusa a forma 2.0 (nome/urgência/indicação/evidence spans), mas com subtipos

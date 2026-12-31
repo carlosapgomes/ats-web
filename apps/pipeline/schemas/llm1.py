@@ -281,7 +281,7 @@ class Llm1Summary(StrictModel):
     """Human-readable one-liner and supporting bullets."""
 
     one_liner: str
-    bullet_points: list[str] = Field(min_length=3, max_length=8)
+    bullet_points: list[str] = Field(min_length=1, max_length=20)
 
 
 class Llm1ExtractionQuality(StrictModel):

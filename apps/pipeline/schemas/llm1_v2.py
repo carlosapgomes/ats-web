@@ -53,7 +53,7 @@ EdaIndicationCategoryV2 = Literal[
 ColonoscopyIndicationCategoryV2 = Literal["screening", "follow_up", "bleeding", "other", "unknown"]
 
 # Limites dos evidence spans por procedimento (D5: spans limitados).
-MAX_EVIDENCE_SPANS_PER_PROCEDURE = 3
+MAX_EVIDENCE_SPANS_PER_PROCEDURE = 10
 MAX_EVIDENCE_FIELD_PATH_LENGTH = 120
 MAX_EVIDENCE_EXCERPT_LENGTH = 2000
 

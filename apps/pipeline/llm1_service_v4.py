@@ -156,6 +156,8 @@ LLM1_V4_DEFAULT_USER_PROMPT = (
 class Llm1V4ValidationError(RuntimeError):
     """Resposta LLM1 v4 falhou validação de schema/consistência."""
 
+    stage: str = "llm1"
+
 
 @dataclass
 class Llm1V4Result:

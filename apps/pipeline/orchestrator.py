@@ -1586,8 +1586,10 @@ def _safe_failure_message(error: Exception) -> str:
     inclui o texto recusado/clinico no CONTEXT; erros de validacao pydantic
     porque o input_value integra a mensagem.
     """
-    if _chains_database_error(error) or _chains_raw_input_error(error):
+    if _chains_database_error(error):
         return "Falha tecnica de persistencia no pipeline; detalhe suprimido por seguranca."
+    if _chains_raw_input_error(error):
+        return "Falha de validacao de schema na resposta do LLM; detalhe suprimido por seguranca."
     return str(error)[:_SAFE_MESSAGE_MAX_CHARS]
 
 
@@ -1650,6 +1652,8 @@ def _record_pipeline_failure(*, case_id: uuid.UUID, error: Exception, skip_if_cl
             "error_code": error_code,
             "stage": stage,
         }
+        if validation_summary:
+            payload["validation"] = validation_summary
         if persisted_status in (CaseStatus.LLM_STRUCT, CaseStatus.LLM_SUGGEST, CaseStatus.FAILED):
             # Identidade ambígua (PI-09) falha ANTES da reconciliação de
             # procedimento e nunca vira revisão NIR pelo gate de escopo; sem

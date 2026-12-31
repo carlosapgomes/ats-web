@@ -15,8 +15,8 @@ class StrictModel(BaseModel):
 
 class Llm2Rationale(StrictModel):
     short_reason: str = Field(max_length=1000)
-    details: list[str] = Field(min_length=2, max_length=6)
-    missing_info_questions: list[str] = Field(max_length=6)
+    details: list[str] = Field(min_length=1, max_length=20)
+    missing_info_questions: list[str] = Field(max_length=20)
 
 
 class Llm2PolicyAlignment(StrictModel):

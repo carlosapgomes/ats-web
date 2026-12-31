@@ -14,7 +14,12 @@ import re
 from typing import Any
 
 from apps.pipeline.llm import RecordingLlmClient
-from apps.pipeline.llm2_service_v4 import Llm2ServiceV4
+from apps.pipeline.llm2_service_v4 import (
+    LLM2_V4_DEFAULT_SYSTEM_PROMPT,
+    LLM2_V4_DEFAULT_USER_PROMPT,
+    Llm2ServiceV4,
+    _render_user_prompt,
+)
 
 RAW_SHA256_PATTERN = re.compile(r"raw_sha256=([0-9a-f]{12})(?![0-9a-f])")
 
@@ -185,3 +190,30 @@ def test_echo_mismatch_with_wrong_procedure_set_still_retries_set(caplog: Any) -
     assert retry_prompt.startswith(base_prompt)
     assert "lista fechada" in retry_prompt[len(base_prompt) :]
     assert "case_id mismatch" in caplog.text
+
+
+# ── Diretriz de concisao nos prompts LLM2 v4 ────────────────────────────────
+
+
+def test_llm2_v4_prompts_include_conciseness_guidance_without_accents_in_defaults() -> None:
+    for prompt in (LLM2_V4_DEFAULT_SYSTEM_PROMPT, LLM2_V4_DEFAULT_USER_PROMPT):
+        assert "rationale.details" in prompt
+        assert "2 a 6" in prompt
+        assert "rationale.missing_info_questions" in prompt
+        assert "ate 6" in prompt or "maximo 6" in prompt
+        assert prompt.isascii(), f"Prompt default nao deve conter acentos: {prompt!r}"
+
+    rendered = _render_user_prompt(
+        template="Template minimo desatualizado",
+        case_id="c1",
+        agency_record_number="12345",
+        llm1_structured_data={},
+        policy_results={},
+        prior_contexts={},
+        detected_procedure_types=("cpre",),
+    )
+    assert "Template minimo desatualizado" in rendered
+    assert "rationale.details" in rendered
+    assert "2 a 6" in rendered
+    assert "rationale.missing_info_questions" in rendered
+    assert "ate 6" in rendered

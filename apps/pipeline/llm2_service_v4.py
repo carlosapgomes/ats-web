@@ -55,7 +55,10 @@ LLM2_V4_DEFAULT_SYSTEM_PROMPT = (
     "procedure_recommendations para cada procedimento reconciliado recebido: "
     "nao omita, nao duplique e nao adicione procedimento. Nao invente "
     "recomendacoes, razoes ou dados sem evidencia; baseie-se apenas nos dados "
-    "recebidos. Nao inclua markdown, blocos de codigo ou chaves extras."
+    "recebidos. Nao inclua markdown, blocos de codigo ou chaves extras. "
+    "Seja conciso e objetivo em rationale: mantenha rationale.details em 2 a 6 "
+    "itens objetivos e rationale.missing_info_questions em ate 6 perguntas "
+    "essenciais, sem repetir informacoes."
 )
 
 LLM2_V4_DEFAULT_USER_PROMPT = (
@@ -66,12 +69,16 @@ LLM2_V4_DEFAULT_USER_PROMPT = (
     "em procedure_recommendations e o global_support_recommendation no nivel "
     "mais restritivo entre os itens. Baseie-se apenas na evidencia recebida; "
     "nao invente dados, razoes ou procedimentos. Nao use palavras em ingles "
-    "nos campos narrativos."
+    "nos campos narrativos. Em cada item, seja objetivo em rationale: use de "
+    "2 a 6 itens em rationale.details e no maximo 6 perguntas em "
+    "rationale.missing_info_questions, agrupando pontos relacionados."
 )
 
 
 class Llm2V4ValidationError(RuntimeError):
     """Resposta LLM2 v4 falhou validação de schema/igualdade de conjuntos."""
+
+    stage: str = "llm2"
 
 
 class Llm2V4ProcedureSetMismatchError(Llm2V4ValidationError):
@@ -222,6 +229,8 @@ def _render_user_prompt(
         f"{_closed_list_declaration(detected_procedure_types)}\n\n"
         "Retorne JSON schema_version 4.0 com um item por procedimento reconciliado "
         "e global_support_recommendation mais restritivo.\n"
+        "Seja conciso em rationale: mantenha rationale.details em 2 a 6 itens objetivos "
+        "e rationale.missing_info_questions em ate 6 perguntas essenciais.\n"
         "Todos os campos narrativos devem estar em português brasileiro (pt-BR).\n"
         "Não use palavras em inglês nos campos narrativos."
     )
